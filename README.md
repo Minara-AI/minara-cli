@@ -385,7 +385,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 337 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 344 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests

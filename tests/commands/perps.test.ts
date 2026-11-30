@@ -907,3 +907,18 @@ describe('perps confirmation gates', () => {
     expect(txConfirm).toHaveBeenCalledOnce();
   });
 });
+
+describe('perps order input validation', () => {
+  it('rejects a non-numeric --size before any API call', async () => {
+    vi.resetModules();
+    const cmd = await getCmd('order');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+
+    await expect(cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', 'lots', '-y'], { from: 'user' })).rejects.toThrow('exit');
+    expect(mockListSubAccounts).not.toHaveBeenCalled();
+    expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+});

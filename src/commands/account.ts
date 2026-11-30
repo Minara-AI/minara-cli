@@ -2,7 +2,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { getCurrentUser } from '../api/auth.js';
 import { requireAuth } from '../config.js';
-import { spinner, unwrapApi, wrapAction } from '../utils.js';
+import { spinner, unwrapApi, wrapAction, sanitizeTerminal, sanitizeDeep } from '../utils.js';
 
 // Wallets to show by default (user-facing addresses)
 const DEFAULT_WALLETS = new Set([
@@ -26,7 +26,7 @@ export const accountCommand = new Command('account')
     const res = await getCurrentUser(creds.accessToken);
     spin.stop();
 
-    const u = unwrapApi(res, 'Failed to fetch account info');
+    const u = sanitizeDeep(unwrapApi(res, 'Failed to fetch account info'));
 
     console.log('');
     console.log(chalk.bold('Account Info:'));
@@ -53,7 +53,7 @@ export const accountCommand = new Command('account')
     if (u.accounts && Object.keys(u.accounts).length > 0) {
       console.log(`  Linked:`);
       for (const provider of Object.keys(u.accounts)) {
-        console.log(`    ${chalk.green('✔')} ${provider}`);
+        console.log(`    ${chalk.green('✔')} ${sanitizeTerminal(provider)}`);
       }
     }
     console.log('');

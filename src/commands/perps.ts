@@ -3,7 +3,7 @@ import { input, select, confirm, number as numberPrompt } from '@inquirer/prompt
 import chalk from 'chalk';
 import * as perpsApi from '../api/perps.js';
 import { requireAuth } from '../config.js';
-import { success, info, warn, spinner, assertApiOk, formatOrderSide, wrapAction, requireTransactionConfirmation, validateAddress } from '../utils.js';
+import { success, info, warn, spinner, assertApiOk, formatOrderSide, wrapAction, requireTransactionConfirmation, validateAddress, sanitizeTerminal } from '../utils.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult, printTable, printKV, POSITION_COLUMNS, FILL_COLUMNS } from '../formatters.js';
 import type { PerpsOrder, PerpSubAccount } from '../types.js';
@@ -567,6 +567,12 @@ const orderCmd = new Command('order')
   .option('--tpsl <type>', 'Trigger type for market orders: tp (take profit) or sl (stop loss)', 'tp')
   .action(wrapAction(async (opts: OrderOpts) => {
     const creds = requireAuth();
+
+    for (const [flag, value] of [['--price', opts.price], ['--size', opts.size]] as const) {
+      if (value !== undefined && !(Number(value) > 0)) {
+        throw new Error(`${flag} must be a positive number`);
+      }
+    }
 
     const resolved = await resolveWallet(creds.accessToken, opts.wallet, 'Place order on which wallet?');
     if (!resolved) return;
@@ -2268,7 +2274,8 @@ const askCmd = new Command('ask')
     console.log('');
 
     if (typeof data === 'string') {
-      console.log(data);
+      // AI output is untrusted: keep line breaks, drop terminal control sequences
+      console.log(sanitizeTerminal(data, { multiline: true }));
     } else {
       printKV(data);
     }

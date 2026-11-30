@@ -3,7 +3,8 @@ import { input, select, confirm, number as numberPrompt } from '@inquirer/prompt
 import chalk from 'chalk';
 import * as loApi from '../api/limitorder.js';
 import { requireAuth } from '../config.js';
-import { success, info, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, formatTokenLabel } from '../utils.js';
+import { success, info, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, formatTokenLabel, parseChainOption, assertTokenOnChain } from '../utils.js';
+import type { Chain } from '../types.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult, printTable, LIMIT_ORDER_COLUMNS } from '../formatters.js';
 
@@ -48,7 +49,8 @@ const createCmd = new Command('create')
       }
     }
 
-    const chain = opts.chain ?? await selectChain('Chain:', true);
+    const chainOpt: Chain | undefined = opts.chain ? parseChainOption(opts.chain) : undefined;
+    const chain: Chain = chainOpt ?? await selectChain('Chain:', true);
 
     const side = opts.side ?? await select({
       message: 'Side:',
@@ -63,6 +65,7 @@ const createCmd = new Command('create')
       validate: (v) => (v.length > 0 ? true : 'Required'),
     });
     const tokenInfo = await lookupToken(tokenInput);
+    assertTokenOnChain(tokenInfo, chain);
 
     const priceCondition = opts.condition ?? await select({
       message: 'Trigger when price is:',
