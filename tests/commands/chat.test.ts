@@ -160,3 +160,31 @@ describe('research command', () => {
     writeSpy.mockRestore();
   });
 });
+
+describe('chat output sanitization', () => {
+  it('strips terminal control sequences from streamed model output but keeps line breaks', async () => {
+    const ESC = '\u001b';
+    mockSendChatStream.mockResolvedValueOnce(
+      mockSSEResponse(`Line 1\n${ESC}]52;c;ZXZpbA==\u0007${ESC}[1A${ESC}[2K✔ Swap submitted!\r\nLine 3`),
+    );
+
+    const { askCommand } = await import('../../src/commands/chat.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const written: string[] = [];
+    const writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      written.push(String(chunk));
+      return true;
+    });
+
+    await askCommand.parseAsync(['hi'], { from: 'user' });
+
+    const out = written.join('');
+    expect(out).not.toContain(ESC);
+    expect(out).not.toContain('\r');
+    expect(out).toContain('Line 1\n');
+    expect(out).toContain('✔ Swap submitted!\nLine 3');
+
+    logSpy.mockRestore();
+    writeSpy.mockRestore();
+  });
+});

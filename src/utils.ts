@@ -62,6 +62,48 @@ export function truncate(str: string, len: number): string {
   return str.length > len ? str.slice(0, len - 1) + '…' : str;
 }
 
+// ─── Terminal sanitization ───────────────────────────────────────────────────
+
+// CSI (ESC [ … final byte), OSC (ESC ] … BEL | ESC \), and two-byte ESC sequences
+// eslint-disable-next-line no-control-regex
+const ANSI_SEQUENCE_RE = /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)?|\u001b[@-Z\\-_]/g;
+// C0 controls (except \t and \n), DEL, C1 controls, and bidi override / isolate characters
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+/**
+ * Strip terminal control sequences from untrusted text (token metadata, API
+ * messages, chat output) so it cannot recolor, move the cursor, rewrite
+ * earlier lines, set the clipboard (OSC 52) or visually reorder characters.
+ *
+ * - Single-line mode (default): tabs and line breaks become a space so a value
+ *   cannot fake extra rows in a confirmation prompt.
+ * - Multiline mode: `\n` is kept (CRLF / lone CR are normalised to `\n`).
+ */
+export function sanitizeTerminal(value: unknown, opts: { multiline?: boolean } = {}): string {
+  let s = String(value ?? '');
+  s = s.replace(ANSI_SEQUENCE_RE, '');
+  s = opts.multiline ? s.replace(/\r\n?/g, '\n') : s.replace(/[\t\n\r]+/g, ' ');
+  return s.replace(CONTROL_CHAR_RE, '');
+}
+
+/**
+ * Recursively apply {@link sanitizeTerminal} to every string (values and keys)
+ * inside an API payload before it is rendered as a table or key-value list.
+ */
+export function sanitizeDeep<T>(value: T): T {
+  if (typeof value === 'string') return sanitizeTerminal(value) as T;
+  if (Array.isArray(value)) return value.map((v) => sanitizeDeep(v)) as T;
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[sanitizeTerminal(k)] = sanitizeDeep(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
 // ─── API error handling ───────────────────────────────────────────────────────
 
 /**
@@ -70,7 +112,7 @@ export function truncate(str: string, len: number): string {
  */
 export function unwrapApi<T>(res: ApiResponse<T>, fallbackMsg: string): T {
   if (!res.success || res.data === undefined || res.data === null) {
-    error(res.error?.message ?? fallbackMsg);
+    error(sanitizeTerminal(res.error?.message ?? fallbackMsg));
     process.exit(1);
   }
   return res.data;
@@ -82,7 +124,7 @@ export function unwrapApi<T>(res: ApiResponse<T>, fallbackMsg: string): T {
  */
 export function assertApiOk(res: ApiResponse<unknown>, fallbackMsg: string): void {
   if (!res.success) {
-    error(res.error?.message ?? fallbackMsg);
+    error(sanitizeTerminal(res.error?.message ?? fallbackMsg));
     process.exit(1);
   }
 }
@@ -195,6 +237,38 @@ export function normalizeChain(raw?: string): Chain | undefined {
   return CHAIN_ALIAS[lower];
 }
 
+/**
+ * Resolve a user-supplied `--chain` value (name, alias or numeric ID) to a
+ * supported chain. Throws on anything unknown instead of passing it through.
+ */
+export function parseChainOption(raw: string): Chain {
+  const chain = normalizeChain(raw.trim());
+  if (!chain) {
+    throw new Error(`Unsupported chain: ${sanitizeTerminal(raw)}. Supported: ${SUPPORTED_CHAINS.join(', ')}`);
+  }
+  return chain;
+}
+
+// Chain-agnostic placeholders used for EVM native tokens
+const EVM_NATIVE_PLACEHOLDER_RE = /^0x(0{40}|e{40})$/i;
+
+/**
+ * Throw if the token's own chain is known and differs from the chain the
+ * request will be sent on (e.g. `--chain ethereum` with a Base-only token).
+ * EVM native-token placeholders (0x0…0 / 0xE…E) are chain-agnostic and skipped.
+ */
+export function assertTokenOnChain(token: TokenDisplayInfo, chain: Chain): void {
+  if (EVM_NATIVE_PLACEHOLDER_RE.test(token.address)) return;
+  const tokenChain = normalizeChain(token.chain);
+  if (tokenChain && tokenChain !== chain) {
+    const label = token.symbol ? `$${sanitizeTerminal(token.symbol)}` : sanitizeTerminal(token.address);
+    throw new Error(
+      `${label} (${sanitizeTerminal(token.address)}) is on ${displayChain(tokenChain)}, not ${displayChain(chain)}. ` +
+      'Pick the token on the intended chain or change --chain.',
+    );
+  }
+}
+
 /** Capitalize chain name for display (e.g. "solana" → "Solana", "bsc" → "BSC"). */
 function displayChain(raw?: string): string {
   const name = normalizeChain(raw) ?? raw ?? 'unknown';
@@ -252,7 +326,13 @@ export async function lookupToken(tokenInput: string): Promise<TokenDisplayInfo>
       throw new Error(`Unknown token: ${tokenInput}`);
     }
 
-    let tokens = res.data;
+    // Token symbol / name are third-party metadata — strip control sequences
+    // before they reach any prompt or confirmation screen.
+    let tokens = res.data.map((t) => ({
+      ...t,
+      symbol: t.symbol === undefined || t.symbol === null ? t.symbol : sanitizeTerminal(t.symbol),
+      name: t.name === undefined || t.name === null ? t.name : sanitizeTerminal(t.name),
+    }));
 
     if (isTicker) {
       const filtered = tokens.filter(
@@ -329,18 +409,29 @@ export async function lookupToken(tokenInput: string): Promise<TokenDisplayInfo>
  * symbol/name are unavailable.
  */
 export function formatTokenLabel(token: TokenDisplayInfo): string {
-  if (!token.symbol) return chalk.yellow(token.address);
-  const ticker = chalk.bold('$' + token.symbol);
-  return token.name ? `${ticker} ${chalk.dim('—')} ${token.name}` : ticker;
+  if (!token.symbol) return chalk.yellow(sanitizeTerminal(token.address));
+  const ticker = chalk.bold('$' + sanitizeTerminal(token.symbol));
+  return token.name ? `${ticker} ${chalk.dim('—')} ${sanitizeTerminal(token.name)}` : ticker;
 }
 
 // ─── Transaction confirmation ─────────────────────────────────────────────────
 
+export interface TransactionDetails {
+  chain?: string;
+  side?: string;
+  amount?: string;
+  destination?: string;
+  /** Extra labelled rows (e.g. wallet, leverage, margin mode). */
+  extra?: [label: string, value: string][];
+}
+
 /**
- * Prompt the user for a mandatory second confirmation before executing a
- * fund-related operation. Controlled by `confirmBeforeTransaction` in config
- * (default: enabled). This confirmation is independent of the `-y` flag and
- * Touch ID — it serves as an extra safety net.
+ * Prompt the user for a second confirmation before executing a fund-related
+ * operation. Controlled by `confirmBeforeTransaction` in config (default:
+ * enabled). Callers decide whether `-y` skips this prompt; Touch ID (when
+ * enabled) is enforced separately via `requireTouchId()`.
+ *
+ * All values are passed through {@link sanitizeTerminal} before printing.
  *
  * @param description  Short one-line summary of the operation.
  * @param token        Optional token metadata to highlight in the prompt.
@@ -350,34 +441,43 @@ export function formatTokenLabel(token: TokenDisplayInfo): string {
 export async function requireTransactionConfirmation(
   description: string,
   token?: TokenDisplayInfo,
-  details?: { chain?: string; side?: string; amount?: string; destination?: string },
+  details?: TransactionDetails,
 ): Promise<void> {
   const config = loadConfig();
-  if (config.confirmBeforeTransaction === false) return;
+  if (config.confirmBeforeTransaction === false) {
+    warn('Transaction confirmation is disabled in config (`minara config` to re-enable).');
+    return;
+  }
+
+  const clean = (v: unknown) => sanitizeTerminal(v);
 
   console.log('');
   console.log(chalk.yellow('⚠'), chalk.bold('Transaction confirmation'));
   if (details?.chain) {
-    console.log(chalk.dim('  Chain    : ') + chalk.cyan(details.chain));
+    console.log(chalk.dim('  Chain    : ') + chalk.cyan(clean(details.chain)));
   }
   if (token) {
-    const ticker = token.symbol ? '$' + token.symbol : undefined;
-    const label = [ticker, token.name].filter(Boolean).join(' — ');
+    const ticker = token.symbol ? '$' + clean(token.symbol) : undefined;
+    const label = [ticker, token.name ? clean(token.name) : undefined].filter(Boolean).join(' — ');
     console.log(chalk.dim('  Token    : ') + (label ? chalk.bold(label) : chalk.dim('Unknown token')));
-    console.log(chalk.dim('  Address  : ') + chalk.yellow(token.address));
+    console.log(chalk.dim('  Address  : ') + chalk.yellow(clean(token.address)));
   }
   if (details?.side) {
-    const s = details.side.toLowerCase();
-    const colored = s === 'buy' ? chalk.green.bold(details.side.toUpperCase()) : chalk.red.bold(details.side.toUpperCase());
+    const side = clean(details.side);
+    const s = side.toLowerCase();
+    const colored = s === 'buy' ? chalk.green.bold(side.toUpperCase()) : chalk.red.bold(side.toUpperCase());
     console.log(chalk.dim('  Side     : ') + colored);
   }
   if (details?.amount) {
-    console.log(chalk.dim('  Amount   : ') + chalk.bold(details.amount));
+    console.log(chalk.dim('  Amount   : ') + chalk.bold(clean(details.amount)));
   }
   if (details?.destination) {
-    console.log(chalk.dim('  To       : ') + chalk.yellow(details.destination));
+    console.log(chalk.dim('  To       : ') + chalk.yellow(clean(details.destination)));
   }
-  console.log(chalk.dim(`  Action   : ${description}`));
+  for (const [label, value] of details?.extra ?? []) {
+    console.log(chalk.dim(`  ${clean(label).padEnd(9)}: `) + chalk.bold(clean(value)));
+  }
+  console.log(chalk.dim(`  Action   : ${clean(description)}`));
   console.log('');
 
   const ok = await confirm({
@@ -421,8 +521,39 @@ export function validateAddress(address: string, chain?: string): true | string 
 
 // ─── Browser ──────────────────────────────────────────────────────────────────
 
-/** Open a URL in the user's default browser (cross-platform). */
+/**
+ * Return the normalised URL if it is safe to hand to the OS browser opener
+ * (https, or http on a loopback host), otherwise `null`.
+ */
+export function safeBrowserUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) return null;
+  return parsed.toString();
+}
+
+/**
+ * Open a URL in the user's default browser (cross-platform).
+ *
+ * Only https URLs (or http on loopback) are opened. On Windows the URL is
+ * passed to `rundll32 url.dll,FileProtocolHandler` instead of `cmd /c start`,
+ * because cmd.exe would interpret `&`, `|`, `^` etc. inside a server-supplied
+ * URL as shell syntax.
+ */
 export function openBrowser(url: string): void {
+  const safeUrl = safeBrowserUrl(url);
+  if (!safeUrl) {
+    console.log(chalk.yellow('⚠'), 'Refusing to open a non-HTTPS link automatically:');
+    console.log(chalk.dim(`  ${sanitizeTerminal(url)}`));
+    return;
+  }
+  url = safeUrl;
+
   const plat = platform();
   let cmd: string;
   let args: string[];
@@ -431,8 +562,8 @@ export function openBrowser(url: string): void {
     cmd = 'open';
     args = [url];
   } else if (plat === 'win32') {
-    cmd = 'cmd';
-    args = ['/c', 'start', '', url];
+    cmd = 'rundll32';
+    args = ['url.dll,FileProtocolHandler', url];
   } else {
     cmd = 'xdg-open';
     args = [url];

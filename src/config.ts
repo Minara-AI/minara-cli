@@ -9,18 +9,37 @@ const CONFIG_FILE = join(MINARA_DIR, 'config.json');
 
 // ─── Directory ───────────────────────────────────────────────────────────────
 
+/** Best-effort chmod — ignored on platforms / filesystems that don't support it. */
+function tightenMode(path: string, mode: number): void {
+  try {
+    chmodSync(path, mode);
+  } catch {
+    // e.g. Windows or a read-only mount — nothing more we can do
+  }
+}
+
 function ensureDir(): void {
   if (!existsSync(MINARA_DIR)) {
     mkdirSync(MINARA_DIR, { recursive: true });
-    chmodSync(MINARA_DIR, 0o700);
   }
+  // Re-apply on every call: a pre-existing directory may have looser permissions
+  tightenMode(MINARA_DIR, 0o700);
+}
+
+/**
+ * Write a private file. `mode` in writeFileSync only applies when the file is
+ * created, so permissions are re-applied explicitly for pre-existing files.
+ */
+function writePrivateFile(path: string, content: string): void {
+  writeFileSync(path, content, { encoding: 'utf-8', mode: 0o600 });
+  tightenMode(path, 0o600);
 }
 
 // ─── Credentials ─────────────────────────────────────────────────────────────
 
 export function saveCredentials(creds: Credentials): void {
   ensureDir();
-  writeFileSync(CREDENTIALS_FILE, JSON.stringify(creds, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  writePrivateFile(CREDENTIALS_FILE, JSON.stringify(creds, null, 2));
 }
 
 export function loadCredentials(): Credentials | null {
@@ -38,7 +57,7 @@ export function clearCredentials(): void {
     if (existsSync(CREDENTIALS_FILE)) unlinkSync(CREDENTIALS_FILE);
   } catch {
     // Best-effort: if file deletion fails, overwrite with empty JSON
-    writeFileSync(CREDENTIALS_FILE, '{}', 'utf-8');
+    writePrivateFile(CREDENTIALS_FILE, '{}');
   }
 }
 
@@ -59,8 +78,10 @@ export interface AppConfig {
   confirmBeforeTransaction?: boolean;
 }
 
+export const DEFAULT_BASE_URL = 'https://api.minara.ai';
+
 const DEFAULT_CONFIG: AppConfig = {
-  baseUrl: 'https://api.minara.ai',
+  baseUrl: DEFAULT_BASE_URL,
   confirmBeforeTransaction: true,
 };
 
@@ -78,7 +99,7 @@ export function saveConfig(config: Partial<AppConfig>): void {
   ensureDir();
   const current = loadConfig();
   const merged = { ...current, ...config };
-  writeFileSync(CONFIG_FILE, JSON.stringify(merged, null, 2), { encoding: 'utf-8', mode: 0o600 });
+  writePrivateFile(CONFIG_FILE, JSON.stringify(merged, null, 2));
 }
 
 export function getMinaraDir(): string {

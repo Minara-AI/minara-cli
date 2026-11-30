@@ -4,7 +4,7 @@ import chalk from 'chalk';
 import { swaps, swapsSimulate } from '../api/crosschain.js';
 import { get } from '../api/client.js';
 import { requireAuth } from '../config.js';
-import { success, info, warn, spinner, assertApiOk, wrapAction, requireTransactionConfirmation, lookupToken, normalizeChain } from '../utils.js';
+import { success, info, warn, spinner, assertApiOk, wrapAction, requireTransactionConfirmation, lookupToken, normalizeChain, assertTokenOnChain } from '../utils.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult, printSwapSimulation } from '../formatters.js';
 import type { SwapSide, Chain, CrossChainSwapsSimulateItem } from '../types.js';
@@ -53,7 +53,9 @@ export const swapCommand = new Command('swap')
       warn(`Unsupported chain: ${opts.chain}`);
       return;
     }
-    if (!chain) {
+    if (chain) {
+      assertTokenOnChain(tokenInfo, chain);
+    } else {
       chain = normalizeChain(tokenInfo.chain);
     }
     if (!chain) {
@@ -118,6 +120,29 @@ export const swapCommand = new Command('swap')
         }
       }
       return;
+    }
+
+    // ── 6. Quote preview ─────────────────────────────────────────────────
+    // Show expected output, fees, slippage and price impact before the user
+    // approves, instead of only echoing their own input back.
+    if (!opts.yes) {
+      const quoteSpin = spinner('Fetching quote…');
+      let quoteShown = false;
+      try {
+        const quoteRes = await swapsSimulate(creds.accessToken, [{
+          chain, side, tokenAddress: tokenInfo.address, buyUsdAmountOrSellTokenAmount: amount,
+        }]);
+        quoteSpin.stop();
+        if (quoteRes?.success && Array.isArray(quoteRes.data) && quoteRes.data.length > 0) {
+          for (const item of quoteRes.data) printSwapSimulation(item);
+          quoteShown = true;
+        }
+      } catch {
+        quoteSpin.stop();
+      }
+      if (!quoteShown) {
+        warn('Could not fetch a quote — expected output, fees and slippage are unknown.');
+      }
     }
 
     // ── 7. Confirm & Touch ID ──────────────────────────────────────────

@@ -28,6 +28,14 @@ function getSubAccountLabel(w: PerpSubAccount): string {
   return `${name}${def}`;
 }
 
+/** Plain-text wallet label (no colors) for transaction confirmation rows. */
+function walletText(w: PerpSubAccount): string {
+  return `${w.name ?? 'Unnamed'}${w.isDefault ? ' (default)' : ''}`;
+}
+
+/** Help text for `-y` on commands whose transaction confirmation cannot be skipped. */
+const YES_COMPAT_OPT = ['-y, --yes', 'Accepted for compatibility; transaction confirmation still applies'] as const;
+
 interface WalletSummary {
   equity: number;
   available: number;
@@ -330,7 +338,7 @@ const depositCmd = new Command('deposit')
   .description('Deposit USDC into Hyperliquid perps (min 5 USDC)')
   .option('-a, --amount <amount>', 'USDC amount')
   .option(WALLET_OPT[0], WALLET_OPT[1])
-  .option('-y, --yes', 'Skip confirmation')
+  .option(YES_COMPAT_OPT[0], YES_COMPAT_OPT[1])
   .action(wrapAction(async (opts) => {
     const creds = requireAuth();
 
@@ -347,13 +355,11 @@ const depositCmd = new Command('deposit')
       process.exit(1);
     }
 
-    console.log(`\n  Deposit : ${chalk.bold(amount)} USDC → ${getSubAccountLabel(wallet)}\n`);
-    if (!opts.yes) {
-      const ok = await confirm({ message: 'Confirm deposit?', default: true });
-      if (!ok) return;
-    }
-
-    await requireTransactionConfirmation(`Deposit ${amount} USDC → ${wallet.name ?? 'Perps'}`);
+    // Single confirmation (always shown unless disabled in config)
+    await requireTransactionConfirmation(`Deposit ${amount} USDC → ${wallet.name ?? 'Perps'}`, undefined, {
+      amount: `${amount} USDC`,
+      extra: [['Wallet', walletText(wallet)]],
+    });
     await requireTouchId();
 
     const spin = spinner('Depositing…');
@@ -371,9 +377,15 @@ const withdrawCmd = new Command('withdraw')
   .option('-a, --amount <amount>', 'USDC amount')
   .option('--to <address>', 'Destination address')
   .option(WALLET_OPT[0], WALLET_OPT[1])
-  .option('-y, --yes', 'Skip confirmation')
+  .option(YES_COMPAT_OPT[0], YES_COMPAT_OPT[1])
   .action(wrapAction(async (opts) => {
     const creds = requireAuth();
+
+    // Validate a flag-supplied address the same way as the interactive prompt
+    if (opts.to) {
+      const addrCheck = validateAddress(opts.to, 'arbitrum');
+      if (addrCheck !== true) throw new Error(addrCheck);
+    }
 
     const resolved = await resolveWallet(creds.accessToken, opts.wallet, 'Withdraw from which wallet?');
     if (!resolved) return;
@@ -383,19 +395,24 @@ const withdrawCmd = new Command('withdraw')
       ? parseFloat(opts.amount)
       : await numberPrompt({ message: 'USDC amount to withdraw:', min: 0.01, required: true });
 
-    const toAddress: string = opts.to ?? await input({
-      message: 'Destination address:',
-      validate: (v) => validateAddress(v, 'arbitrum'),
-    });
-
-    console.log(`\n  Withdraw : ${chalk.bold(amount)} USDC from ${getSubAccountLabel(wallet)} → ${chalk.yellow(toAddress)}\n`);
-    warn('Withdrawals may take time to process.');
-    if (!opts.yes) {
-      const ok = await confirm({ message: 'Confirm withdrawal?', default: false });
-      if (!ok) return;
+    if (!amount || !Number.isFinite(amount) || amount <= 0) {
+      throw new Error('Amount must be a positive number');
     }
 
-    await requireTransactionConfirmation(`Withdraw ${amount} USDC → ${toAddress}`);
+    const toAddress: string = (opts.to ?? await input({
+      message: 'Destination address:',
+      validate: (v) => validateAddress(v, 'arbitrum'),
+    })).trim();
+
+    warn('Withdrawals may take time to process.');
+
+    // Single confirmation (always shown unless disabled in config)
+    await requireTransactionConfirmation(`Withdraw ${amount} USDC → ${toAddress}`, undefined, {
+      chain: 'Arbitrum',
+      amount: `${amount} USDC`,
+      destination: toAddress,
+      extra: [['Wallet', walletText(wallet)]],
+    });
     await requireTouchId();
 
     const spin = spinner('Withdrawing…');
@@ -1082,6 +1099,8 @@ interface LeverageOpts {
   wallet?: string;
   symbol?: string;
   leverage?: string;
+  margin?: string;
+  yes?: boolean;
 }
 
 const leverageCmd = new Command('leverage')
@@ -1089,8 +1108,19 @@ const leverageCmd = new Command('leverage')
   .option(WALLET_OPT[0], WALLET_OPT[1])
   .option('-s, --symbol <TOKEN>', 'Target token symbol (e.g. ETH, SOL, BTC)')
   .option('-l, --leverage <VALUE>', 'Leverage multiplier (e.g. 2, 3, 5, 10)')
+  .option('-m, --margin <MODE>', 'Margin mode: cross or isolated (default: cross when --symbol and --leverage are given)')
+  .option('-y, --yes', 'Skip transaction confirmation (Touch ID still required if enabled)')
   .action(wrapAction(async (opts: LeverageOpts) => {
     const creds = requireAuth();
+
+    let marginFlag: boolean | undefined;
+    if (opts.margin !== undefined) {
+      const m = opts.margin.toLowerCase();
+      if (m !== 'cross' && m !== 'isolated') {
+        throw new Error(`Invalid margin mode: ${opts.margin}. Use "cross" or "isolated".`);
+      }
+      marginFlag = m === 'cross';
+    }
 
     const resolved = await resolveWallet(creds.accessToken, opts.wallet, 'Update leverage on which wallet?');
     if (!resolved) return;
@@ -1150,9 +1180,12 @@ const leverageCmd = new Command('leverage')
     }
 
     // Determine margin mode (cross vs isolated)
-    // In non-interactive mode with both symbol and leverage, default to cross margin
+    // Explicit --margin wins; in non-interactive mode with both symbol and
+    // leverage, default to cross margin (shown in the confirmation below).
     let isCross: boolean;
-    if (opts.symbol && opts.leverage) {
+    if (marginFlag !== undefined) {
+      isCross = marginFlag;
+    } else if (opts.symbol && opts.leverage) {
       isCross = true;
     } else {
       isCross = await select({
@@ -1163,6 +1196,23 @@ const leverageCmd = new Command('leverage')
         ],
       });
     }
+
+    // Changing leverage / margin mode alters liquidation risk on real positions
+    if (!opts.yes) {
+      await requireTransactionConfirmation(
+        `Set ${symbol} leverage to ${leverage}x (${isCross ? 'cross' : 'isolated'})`,
+        undefined,
+        {
+          extra: [
+            ['Wallet', walletText(wallet)],
+            ['Symbol', symbol],
+            ['Leverage', `${leverage}x (max ${maxLev}x)`],
+            ['Margin', isCross ? 'Cross' : 'Isolated'],
+          ],
+        },
+      );
+    }
+    await requireTouchId();
 
     const spin = spinner('Updating leverage…');
     const res = await perpsApi.updateLeverage(creds.accessToken, { symbol, isCross, leverage: leverage!, subAccountId: walletId });
@@ -1447,6 +1497,19 @@ const autopilotCmd = new Command('autopilot')
 
         case 'on':
           if (state.strategyId) {
+            // Enabling lets the AI open / close real positions on this wallet
+            await requireTransactionConfirmation(
+              `Turn ON autopilot "${strategyDisplayName(state)}" — AI will trade on this wallet`,
+              undefined,
+              {
+                extra: [
+                  ['Wallet', walletText(wallet)],
+                  ['Strategy', `${strategyDisplayName(state)} (${state.strategyId})`],
+                  ['Symbols', state.symbols?.join(', ') || '—'],
+                ],
+              },
+            );
+            await requireTouchId();
             const spin = spinner('Enabling autopilot…');
             const res = await perpsApi.enableStrategy(creds.accessToken, state.strategyId);
             spin.stop();
@@ -1476,6 +1539,19 @@ const autopilotCmd = new Command('autopilot')
             default: state.symbols?.join(',') ?? '',
           });
           const symbols = symbolsInput.split(',').map((s) => s.trim().toUpperCase()).filter(Boolean);
+          await requireTransactionConfirmation(
+            `Update autopilot symbols for "${strategyDisplayName(state)}"`,
+            undefined,
+            {
+              extra: [
+                ['Wallet', walletText(wallet)],
+                ['Status', state.active ? 'ON (takes effect immediately)' : 'OFF'],
+                ['Current', state.symbols?.join(', ') || '—'],
+                ['New', symbols.join(', ') || '—'],
+              ],
+            },
+          );
+          await requireTouchId();
           const spin = spinner('Updating symbols…');
           const res = await perpsApi.updateStrategy(creds.accessToken, {
             strategyId: state.strategyId!,
@@ -1513,6 +1589,18 @@ const autopilotCmd = new Command('autopilot')
             break;
           }
 
+          await requireTransactionConfirmation(
+            `Update autopilot config for "${strategyDisplayName(state)}"`,
+            undefined,
+            {
+              extra: [
+                ['Wallet', walletText(wallet)],
+                ['Status', state.active ? 'ON (takes effect immediately)' : 'OFF'],
+                ['Config', JSON.stringify(newConfig)],
+              ],
+            },
+          );
+          await requireTouchId();
           const spin = spinner('Updating config…');
           const res = await perpsApi.updateStrategy(creds.accessToken, {
             strategyId: state.strategyId!,
@@ -1586,6 +1674,19 @@ async function createNewStrategy(
   } catch {
     warn('Invalid JSON — using default config.');
   }
+
+  await requireTransactionConfirmation(
+    `Create autopilot strategy on ${walletText(wallet)}`,
+    undefined,
+    {
+      extra: [
+        ['Wallet', walletText(wallet)],
+        ['Symbols', symbols.join(', ') || '—'],
+        ['Config', strategyConfig ? JSON.stringify(strategyConfig) : 'default'],
+      ],
+    },
+  );
+  await requireTouchId();
 
   const spin = spinner('Creating autopilot strategy…');
   const res = await perpsApi.createStrategy(token, {

@@ -1,9 +1,10 @@
 import { Command } from 'commander';
 import { input, select, confirm } from '@inquirer/prompts';
 import chalk from 'chalk';
-import { loadConfig, saveConfig, getMinaraDir } from '../config.js';
-import { success, info, warn, wrapAction } from '../utils.js';
+import { loadConfig, saveConfig, getMinaraDir, DEFAULT_BASE_URL } from '../config.js';
+import { success, info, warn, wrapAction, sanitizeTerminal } from '../utils.js';
 import { isTouchIdAvailable } from '../touchid.js';
+import { isTrustedBaseUrl } from '../api/client.js';
 
 export const configCommand = new Command('config')
   .description('View or update CLI configuration')
@@ -32,7 +33,7 @@ export const configCommand = new Command('config')
       case 'show':
         console.log('');
         console.log(chalk.bold('Current Configuration:'));
-        console.log(`  Base URL      : ${chalk.cyan(config.baseUrl)}`);
+        console.log(`  Base URL      : ${chalk.cyan(sanitizeTerminal(config.baseUrl))}${isTrustedBaseUrl(config.baseUrl) ? '' : chalk.red('  (untrusted — requests are blocked)')}`);
         console.log(`  Touch ID      : ${config.touchId ? chalk.green('Enabled') : chalk.dim('Disabled')}`);
         console.log(`  Confirm Tx    : ${confirmTx ? chalk.green('Enabled') : chalk.dim('Disabled')}`);
         console.log(`  Config Dir    : ${chalk.dim(getMinaraDir())}`);
@@ -42,16 +43,10 @@ export const configCommand = new Command('config')
       case 'baseUrl': {
         const url = await input({
           message: 'Base URL:',
-          default: config.baseUrl,
-          validate: (v) => {
-            try {
-              const u = new URL(v);
-              if (u.protocol !== 'https:' && u.hostname !== 'localhost' && u.hostname !== '127.0.0.1') {
-                return 'Base URL must use HTTPS (HTTP allowed only for localhost)';
-              }
-              return true;
-            } catch { return 'Please enter a valid URL'; }
-          },
+          default: isTrustedBaseUrl(config.baseUrl) ? config.baseUrl : DEFAULT_BASE_URL,
+          validate: (v) => isTrustedBaseUrl(v)
+            ? true
+            : 'Base URL must be https://minara.ai or https://*.minara.ai (http/https on localhost allowed for development)',
         });
         saveConfig({ baseUrl: url });
         success(`Base URL set to ${url}`);

@@ -767,3 +767,143 @@ describe('perps leverage command', () => {
     logSpy.mockRestore();
   });
 });
+
+// ─── confirmation gates (security hardening) ────────────────────────────
+
+describe('perps confirmation gates', () => {
+  const ASSETS = [
+    { name: 'ETH', maxLeverage: 50, szDecimals: 4, markPx: 3500 },
+  ];
+
+  /** Fresh module graph per test: Commander options are singletons. */
+  async function freshCmd(name: string) {
+    const cmd = await getCmd(name);
+    const utils = await import('../../src/utils.js');
+    const touch = await import('../../src/touchid.js');
+    return {
+      cmd,
+      txConfirm: vi.mocked(utils.requireTransactionConfirmation),
+      touchId: vi.mocked(touch.requireTouchId),
+    };
+  }
+
+  beforeEach(() => {
+    vi.resetModules();
+    mockRequireAuth.mockReturnValue({ accessToken: 'test-token' });
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT] as never });
+    mockGetAssetMeta.mockResolvedValue(ASSETS);
+    mockUpdateLeverage.mockResolvedValue({ success: true, data: undefined });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  it('leverage: asks for transaction confirmation and Touch ID before updating', async () => {
+    const { cmd, txConfirm, touchId } = await freshCmd('leverage');
+    await cmd.parseAsync(['-s', 'ETH', '-l', '5'], { from: 'user' });
+
+    expect(txConfirm).toHaveBeenCalledOnce();
+    const [desc, , details] = txConfirm.mock.calls[0];
+    expect(desc).toContain('5x');
+    expect(details?.extra).toEqual(expect.arrayContaining([['Margin', 'Cross'], ['Symbol', 'ETH']]));
+    expect(touchId).toHaveBeenCalledOnce();
+    expect(txConfirm.mock.invocationCallOrder[0]).toBeLessThan(mockUpdateLeverage.mock.invocationCallOrder[0]);
+  });
+
+  it('leverage: does not update when the confirmation is declined', async () => {
+    const { cmd, txConfirm } = await freshCmd('leverage');
+    txConfirm.mockRejectedValueOnce(new Error('cancelled'));
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(cmd.parseAsync(['-s', 'ETH', '-l', '5'], { from: 'user' })).rejects.toThrow('exit');
+    expect(mockUpdateLeverage).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('leverage: -y skips the confirmation prompt but still runs Touch ID', async () => {
+    const { cmd, txConfirm, touchId } = await freshCmd('leverage');
+    await cmd.parseAsync(['-s', 'ETH', '-l', '5', '-y'], { from: 'user' });
+
+    expect(txConfirm).not.toHaveBeenCalled();
+    expect(touchId).toHaveBeenCalledOnce();
+    expect(mockUpdateLeverage).toHaveBeenCalled();
+  });
+
+  it('leverage: --margin isolated is honoured', async () => {
+    const { cmd } = await freshCmd('leverage');
+    await cmd.parseAsync(['-s', 'ETH', '-l', '3', '--margin', 'isolated'], { from: 'user' });
+
+    expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: false, leverage: 3 }));
+  });
+
+  it('leverage: rejects an invalid --margin value', async () => {
+    const { cmd } = await freshCmd('leverage');
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(cmd.parseAsync(['-s', 'ETH', '-l', '3', '--margin', 'portfolio'], { from: 'user' })).rejects.toThrow('exit');
+    expect(mockUpdateLeverage).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('autopilot: turning ON requires confirmation + Touch ID before enableStrategy', async () => {
+    mockGetSupportedSymbols.mockResolvedValue({ success: true, data: ['BTC'] as never });
+    vi.mocked(perpsApi.getPerformanceMetrics).mockResolvedValue({ success: true, data: {} });
+    mockGetStrategies.mockResolvedValue({
+      success: true,
+      data: [{ _id: 'strat1', name: 'Alpha', status: 'disabled', symbols: ['BTC'], subAccountId: 'w-default' }] as never,
+    });
+    mockSelect.mockResolvedValueOnce('on' as never).mockResolvedValueOnce('back' as never);
+    mockEnableStrategy.mockResolvedValue({ success: true, data: {} });
+
+    const { cmd, txConfirm, touchId } = await freshCmd('autopilot');
+    await cmd.parseAsync([], { from: 'user' });
+
+    expect(txConfirm).toHaveBeenCalledOnce();
+    expect(touchId).toHaveBeenCalledOnce();
+    expect(txConfirm.mock.invocationCallOrder[0]).toBeLessThan(mockEnableStrategy.mock.invocationCallOrder[0]);
+  });
+
+  it('autopilot: creating a strategy requires confirmation before createStrategy', async () => {
+    mockGetSupportedSymbols.mockResolvedValue({ success: true, data: ['BTC', 'ETH'] as never });
+    mockGetStrategies.mockResolvedValue({ success: true, data: [] as never });
+    mockSelect.mockResolvedValueOnce('create' as never);
+    mockInput.mockResolvedValueOnce('BTC').mockResolvedValueOnce('{}');
+    mockCreateStrategy.mockResolvedValue({ success: true, data: {} });
+
+    const { cmd, txConfirm } = await freshCmd('autopilot');
+    await cmd.parseAsync([], { from: 'user' });
+
+    expect(txConfirm).toHaveBeenCalledOnce();
+    expect(txConfirm.mock.invocationCallOrder[0]).toBeLessThan(mockCreateStrategy.mock.invocationCallOrder[0]);
+  });
+
+  it('withdraw: rejects an invalid --to address before any API call', async () => {
+    const { cmd } = await freshCmd('withdraw');
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(cmd.parseAsync(['-a', '10', '--to', 'not-an-address'], { from: 'user' })).rejects.toThrow('exit');
+    expect(vi.mocked(perpsApi.withdraw)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('withdraw: single confirmation showing the full destination, even with -y', async () => {
+    vi.mocked(perpsApi.withdraw).mockResolvedValue({ success: true, data: {} });
+    const dest = '0x1234567890abcdef1234567890abcdef12345678';
+    const { cmd, txConfirm } = await freshCmd('withdraw');
+    await cmd.parseAsync(['-a', '10', '--to', dest, '-y'], { from: 'user' });
+
+    expect(mockConfirm).not.toHaveBeenCalled();
+    expect(txConfirm).toHaveBeenCalledOnce();
+    expect(txConfirm.mock.calls[0][2]?.destination).toBe(dest);
+  });
+
+  it('deposit: no default-yes pre-prompt — only the transaction confirmation', async () => {
+    vi.mocked(perpsApi.deposit).mockResolvedValue({ success: true, data: {} });
+    const { cmd, txConfirm } = await freshCmd('deposit');
+    await cmd.parseAsync(['-a', '10'], { from: 'user' });
+
+    expect(mockConfirm).not.toHaveBeenCalled();
+    expect(txConfirm).toHaveBeenCalledOnce();
+  });
+});
