@@ -922,3 +922,83 @@ describe('perps order input validation', () => {
     exitSpy.mockRestore();
   });
 });
+
+// ─── perps ask quick order (AI output bounded by market data) ───────────
+
+describe('buildQuickOrderPlan', () => {
+  const META = { markPx: 3500, szDecimals: 4 };
+
+  it('refuses when the live price is unavailable', async () => {
+    const { buildQuickOrderPlan } = await import('../../src/commands/perps.js');
+    expect(buildQuickOrderPlan({ entryPrice: 3500, size: 1 }, undefined, 1000, 10)).toHaveProperty('error');
+    expect(buildQuickOrderPlan({ entryPrice: 3500, size: 1 }, { markPx: 0 }, 1000, 10)).toHaveProperty('error');
+  });
+
+  it('refuses when the AI entry is more than 2% from the live price', async () => {
+    const { buildQuickOrderPlan } = await import('../../src/commands/perps.js');
+    const res = buildQuickOrderPlan({ entryPrice: 3700, size: 1 }, META, 1000, 10);
+    expect(res).toHaveProperty('error');
+    expect((res as { error: string }).error).toMatch(/5\.7% away/);
+  });
+
+  it('caps an oversized AI size at margin × leverage / price and floors to size decimals', async () => {
+    const { buildQuickOrderPlan } = await import('../../src/commands/perps.js');
+    expect(buildQuickOrderPlan({ entryPrice: 3510, size: 100 }, META, 1000, 10))
+      .toEqual({ markPx: 3500, size: 2.8571, capped: true });
+  });
+
+  it('keeps a smaller AI size', async () => {
+    const { buildQuickOrderPlan } = await import('../../src/commands/perps.js');
+    expect(buildQuickOrderPlan({ entryPrice: 3490, size: 0.5 }, META, 1000, 10))
+      .toEqual({ markPx: 3500, size: 0.5, capped: false });
+  });
+});
+
+describe('perps ask quick order', () => {
+  beforeEach(() => {
+    vi.resetModules();
+    mockRequireAuth.mockReturnValue({ accessToken: 'test-token' });
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT] as never });
+    mockGetStrategies.mockResolvedValue({ success: true, data: [] as never });
+    mockGetAssetMeta.mockResolvedValue([{ name: 'ETH', maxLeverage: 50, szDecimals: 4, markPx: 3500 }]);
+    vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([]);
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue({ success: true, data: {} as never });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  function answerPrompts() {
+    mockSelect.mockResolvedValueOnce('ETH' as never).mockResolvedValueOnce('day-trading' as never);
+    mockInput.mockResolvedValueOnce('1000').mockResolvedValueOnce('10');
+  }
+
+  it('places a market order bounded by the live price and the user margin × leverage', async () => {
+    answerPrompts();
+    vi.mocked(perpsApi.priceAnalysis).mockResolvedValue({
+      success: true, data: { recommendation: 'long', entryPrice: 3510, size: 100 } as never,
+    });
+    mockConfirm.mockResolvedValueOnce(true as never);
+
+    const cmd = await getCmd('ask');
+    const utils = await import('../../src/utils.js');
+    await cmd.parseAsync([], { from: 'user' });
+
+    expect(vi.mocked(perpsApi.placeOrders)).toHaveBeenCalledOnce();
+    const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
+    expect(order).toMatchObject({ a: 'ETH', b: true, s: '2.8571', p: (3500 * 1.01).toPrecision(5) });
+    expect(order.t).toEqual({ trigger: { triggerPx: '3500', tpsl: 'tp', isMarket: true } });
+    expect(vi.mocked(utils.requireTransactionConfirmation)).toHaveBeenCalledOnce();
+  });
+
+  it('does not offer the quick order when the AI entry is far from the market', async () => {
+    answerPrompts();
+    vi.mocked(perpsApi.priceAnalysis).mockResolvedValue({
+      success: true, data: { recommendation: 'short', entryPrice: 5000 } as never,
+    });
+
+    const cmd = await getCmd('ask');
+    await cmd.parseAsync([], { from: 'user' });
+
+    expect(mockConfirm).not.toHaveBeenCalled();
+    expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+  });
+});
