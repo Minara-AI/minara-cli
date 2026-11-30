@@ -164,7 +164,14 @@ minara perps close                 # Close a position: pick from list → market
 minara perps close --all           # Close all positions at once
 ```
 
-> **Market orders:** `perps order -T market`, `perps close` and the `perps ask` quick order are sent as immediate-or-cancel (IOC) limit orders, priced 1% beyond the mark price (or at `--price` if you pass one). They fill immediately or are cancelled. They never sit as a pending trigger. The old `--tpsl` flag is no longer accepted.
+> **Market orders:** `perps order -T market`, `perps close` and the `perps ask` quick order are sent as immediate-or-cancel (IOC) limit orders, priced 1% beyond the mark price (or at `--price` if you pass one). They fill immediately or are cancelled. They never sit as a pending trigger. The old `--tpsl` flag is no longer accepted. After submitting, the CLI reads Hyperliquid's per-order result. It shows the filled size and average price, warns about partial fills, and exits with an error if the order was rejected (for example, no liquidity within 1%).
+
+> **Order rules:** prices and sizes follow Hyperliquid's [tick and lot sizes](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size):
+> - a price has at most 5 significant figures and at most 6 − szDecimals decimals (whole-number prices are always allowed);
+> - a size has at most szDecimals decimals;
+> - a new order must be worth at least $10.
+>
+> Orders that break these rules are refused before anything is sent, and an invalid `--price` gets the nearest valid price as a suggestion.
 
 ```bash
 minara perps cancel                # Cancel an order: pick from open orders list
@@ -390,7 +397,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 366 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 395 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests

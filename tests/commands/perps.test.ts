@@ -947,6 +947,12 @@ describe('buildQuickOrderPlan', () => {
       .toEqual({ markPx: 3500, size: 2.8571, capped: true });
   });
 
+  it('refuses an order worth less than the $10 Hyperliquid minimum', async () => {
+    const { buildQuickOrderPlan } = await import('../../src/commands/perps.js');
+    const res = buildQuickOrderPlan({ entryPrice: 3500, size: 0.002 }, META, 1000, 10);
+    expect((res as { error: string }).error).toMatch(/below Hyperliquid's \$10 minimum/);
+  });
+
   it('keeps a smaller AI size', async () => {
     const { buildQuickOrderPlan } = await import('../../src/commands/perps.js');
     expect(buildQuickOrderPlan({ entryPrice: 3490, size: 0.5 }, META, 1000, 10))
@@ -984,7 +990,7 @@ describe('perps ask quick order', () => {
 
     expect(vi.mocked(perpsApi.placeOrders)).toHaveBeenCalledOnce();
     const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
-    expect(order).toMatchObject({ a: 'ETH', b: true, s: '2.8571', p: (3500 * 1.01).toPrecision(5) });
+    expect(order).toMatchObject({ a: 'ETH', b: true, s: '2.8571', p: '3535' });
     expect(order.t).toEqual({ limit: { tif: 'Ioc' } });
     expect(vi.mocked(utils.requireTransactionConfirmation)).toHaveBeenCalledOnce();
   });
@@ -1033,7 +1039,8 @@ describe('perps close / order execution', () => {
     expect(vi.mocked(perpsApi.placeOrders)).toHaveBeenCalledOnce();
     const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
     // Closing a long = sell, reduce-only, bounded 1% below mark, immediate-or-cancel
-    expect(order).toMatchObject({ a: 'ETH', b: false, r: true, s: '0.5', p: (3500 * 0.99).toPrecision(5) });
+    // No trailing zero: "3465.0" would change the signed payload and be rejected
+    expect(order).toMatchObject({ a: 'ETH', b: false, r: true, s: '0.5', p: '3465' });
     expect(order.t).toEqual({ limit: { tif: 'Ioc' } });
   });
 
@@ -1042,7 +1049,7 @@ describe('perps close / order execution', () => {
     await cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', '0.1', '-y'], { from: 'user' });
 
     const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
-    expect(order).toMatchObject({ a: 'ETH', b: true, s: '0.1', p: (3500 * 1.01).toPrecision(5) });
+    expect(order).toMatchObject({ a: 'ETH', b: true, s: '0.1', p: '3535' });
     expect(order.t).toEqual({ limit: { tif: 'Ioc' } });
   });
 
@@ -1054,6 +1061,147 @@ describe('perps close / order execution', () => {
     await expect(cmd.parseAsync(['-S', 'short', '-s', 'ETH', '-z', '0.1', '--tpsl', 'sl', '-y'], { from: 'user' }))
       .rejects.toThrow('exit');
     expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  // Hyperliquid answers status "ok" even when an individual order is rejected
+  const hlOrderRes = (statuses: unknown[]) => ({
+    success: true, data: { status: 'ok', response: { type: 'order', data: { statuses } } } as never,
+  });
+  const IOC_NO_FILL = 'Order could not immediately match against any resting orders. asset=1';
+
+  function captureOutput() {
+    const logs: string[] = [];
+    const errors: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...a) => { errors.push(a.join(' ')); });
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    return { logs, errors, exitSpy };
+  }
+
+  it('order: reports the fill size and price returned by Hyperliquid', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ filled: { totalSz: '0.1', avgPx: '3501.2', oid: 1 } }]));
+    const { logs, exitSpy } = captureOutput();
+
+    const cmd = await getCmd('order');
+    await cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', '0.1', '-y'], { from: 'user' });
+
+    expect(logs.join('\n')).toContain('Filled 0.1 ETH @ $3501.2');
+    exitSpy.mockRestore();
+  });
+
+  it('order: an IOC order that finds no liquidity fails instead of saying "submitted"', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ error: IOC_NO_FILL }]));
+    const { logs, errors, exitSpy } = captureOutput();
+
+    const cmd = await getCmd('order');
+    await expect(cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', '0.1', '-y'], { from: 'user' })).rejects.toThrow('exit');
+
+    expect(errors.join('\n')).toContain(`Hyperliquid rejected the order: ${IOC_NO_FILL}`);
+    expect(logs.join('\n')).not.toMatch(/submitted|Filled/);
+    exitSpy.mockRestore();
+  });
+
+  it('order: warns when an IOC order is only partly filled', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ filled: { totalSz: '0.04', avgPx: '3501', oid: 1 } }]));
+    const { logs, exitSpy } = captureOutput();
+
+    const cmd = await getCmd('order');
+    await cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', '0.1', '-y'], { from: 'user' });
+
+    expect(logs.join('\n')).toContain('Only 0.04 of 0.1 filled');
+    exitSpy.mockRestore();
+  });
+
+  it('order: BTC above $100k is priced without exponent notation', async () => {
+    mockGetAssetMeta.mockResolvedValue([{ name: 'BTC', maxLeverage: 40, szDecimals: 5, markPx: 101000 }]);
+    const cmd = await getCmd('order');
+    await cmd.parseAsync(['-S', 'long', '-s', 'BTC', '-z', '0.00020', '-y'], { from: 'user' });
+
+    const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
+    // (101000 * 1.01).toPrecision(5) would be "1.0201e+5"
+    expect(order).toMatchObject({ a: 'BTC', b: true, p: '102010', s: '0.0002' });
+  });
+
+  it('order: rejects a size with more decimals than the asset allows, before submitting', async () => {
+    const { errors, exitSpy } = captureOutput();
+    const cmd = await getCmd('order');
+    await expect(cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', '0.12345', '-y'], { from: 'user' })).rejects.toThrow('exit');
+
+    expect(errors.join('\n')).toContain('Size 0.12345 has more than 4 decimal place(s) for ETH');
+    expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('order: rejects orders under the $10 minimum, before submitting', async () => {
+    const { errors, exitSpy } = captureOutput();
+    const cmd = await getCmd('order');
+    await expect(cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', '0.002', '-y'], { from: 'user' })).rejects.toThrow('exit');
+
+    expect(errors.join('\n')).toContain("below Hyperliquid's $10 minimum");
+    expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('order: a limit price off the tick grid is rejected with the nearest valid price', async () => {
+    mockGetAssetMeta.mockResolvedValue([{ name: 'BTC', maxLeverage: 40, szDecimals: 5, markPx: 97000 }]);
+    const { errors, exitSpy } = captureOutput();
+    const cmd = await getCmd('order');
+    await expect(cmd.parseAsync(['-S', 'long', '-s', 'BTC', '-T', 'limit', '-p', '97000.55', '-z', '0.001', '-y'], { from: 'user' }))
+      .rejects.toThrow('exit');
+
+    expect(errors.join('\n')).toContain('Price 97000.55 has more than 1 decimal place(s) for BTC on Hyperliquid (nearest valid: 97001)');
+    expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('order: a valid limit price is sent without trailing zeros', async () => {
+    const cmd = await getCmd('order');
+    await cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-T', 'limit', '-p', '3400.50', '-z', '0.0100', '-y'], { from: 'user' });
+
+    const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
+    expect(order).toMatchObject({ p: '3400.5', s: '0.01' });
+    expect(order.t).toEqual({ limit: { tif: 'Gtc' } });
+  });
+
+  it('close: a rejected close is reported as a failure and exits non-zero', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ error: IOC_NO_FILL }]));
+    const { logs, exitSpy } = captureOutput();
+
+    const cmd = await getCmd('close');
+    await cmd.parseAsync(['-s', 'ETH', '-y'], { from: 'user' });
+
+    const out = logs.join('\n');
+    expect(out).toContain('Failed to close 1 position(s)');
+    expect(out).toContain(IOC_NO_FILL);
+    expect(out).not.toContain('Closed 1 position(s)');
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+    exitSpy.mockRestore();
+  });
+
+  it('close: a partial fill is not reported as closed', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ filled: { totalSz: '0.2', avgPx: '3466', oid: 1 } }]));
+    const { logs, exitSpy } = captureOutput();
+
+    const cmd = await getCmd('close');
+    await cmd.parseAsync(['-s', 'ETH', '-y'], { from: 'user' });
+
+    expect(logs.join('\n')).toContain('only 0.2 of 0.5 filled; part of the position is still open');
+    expect(process.exitCode).toBe(1);
+    process.exitCode = 0;
+    exitSpy.mockRestore();
+  });
+
+  it('close: a full fill is reported as closed', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ filled: { totalSz: '0.5', avgPx: '3466', oid: 1 } }]));
+    const { logs, exitSpy } = captureOutput();
+
+    const cmd = await getCmd('close');
+    await cmd.parseAsync(['-s', 'ETH', '-y'], { from: 'user' });
+
+    expect(logs.join('\n')).toContain('Closed 1 position(s)');
+    expect(process.exitCode ?? 0).toBe(0);
     exitSpy.mockRestore();
   });
 
