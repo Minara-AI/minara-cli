@@ -390,7 +390,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 362 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 366 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests
@@ -404,13 +404,16 @@ npm run test:coverage   # With v8 coverage report
 - **Touch ID** — Optional biometric protection for all fund operations (macOS only). A native Swift helper binary is compiled on first use and cached in `~/.minara/`
 - **Token Verification** — Token ticker, name, and full contract address are always displayed before any transaction to prevent wrong-token mistakes. `$TICKER` lookups require an exact symbol match. When you have already chosen a chain (or passed `--chain`), only tokens on that chain are offered. If several tokens share a symbol, the picker shows each one's full contract address and market cap, lists the highest market cap first, and warns about same-chain lookalikes. Third-party token names are length-capped and stripped of control characters
 - **Trusted API host only** — requests (including the session token and email login codes) are only sent to `https://*.minara.ai` or localhost; any other configured base URL is refused
-- **Safe terminal output** — token names / symbols, API messages and chat output are stripped of terminal control sequences before display, so third-party metadata cannot rewrite or spoof confirmation screens
+- **Safe terminal output** — every API response (including Hyperliquid market data) is stripped of terminal control sequences, C1 controls and bidi override characters as it arrives. Chat output is cleaned the same way as it streams. Third-party metadata cannot rewrite or spoof confirmation screens
 - **Re-login safety** — after an expired session, the original request is only retried if you sign back in to the same account
 - Credentials are stored in `~/.minara/credentials.json` with `0600` file permissions (re-applied on every write)
 - The `~/.minara/` directory is kept at `0700` permissions
 - Tokens are never logged or printed to the console
-- OAuth login uses a temporary local server that shuts down after the callback
+- **Pinned dependencies** — the package ships an `npm-shrinkwrap.json`, so `npm i -g minara` installs exactly the dependency versions that were tested
+- **Release provenance** — releases are published from GitHub Actions with npm provenance, so you can check which commit and workflow built a version (`npm audit signatures`)
 - Non-TTY environments (CI/pipes) skip interactive prompts and return errors directly
+
+> **Limits of client-side protection:** transaction confirmation and Touch ID run inside the CLI on your machine. A process that already runs as your user (including an AI agent with shell access) can edit `~/.minara/config.json`, replace files in `~/.minara/`, or modify the installed CLI, so treat these checks as protection against mistakes and misleading prompts, not against code that already controls your account on this machine. Only give agents the access they need, and prefer running them in a sandbox.
 
 ## License
 
