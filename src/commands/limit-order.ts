@@ -64,7 +64,7 @@ const createCmd = new Command('create')
       message: 'Target token (contract address or ticker):',
       validate: (v) => (v.length > 0 ? true : 'Required'),
     });
-    const tokenInfo = await lookupToken(tokenInput);
+    const tokenInfo = await lookupToken(tokenInput, { chain });
     assertTokenOnChain(tokenInfo, chain);
 
     const priceCondition = opts.condition ?? await select({

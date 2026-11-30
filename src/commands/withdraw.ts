@@ -71,7 +71,7 @@ export const withdrawCommand = new Command('withdraw')
       message: `Token on ${chalk.cyan(chain)} (address or ticker, native = ${'0x' + '0'.repeat(40)}):`,
       validate: (v) => (v.length > 0 ? true : 'Token is required'),
     });
-    const tokenInfo = await lookupToken(tokenInput);
+    const tokenInfo = await lookupToken(tokenInput, { chain });
     assertTokenOnChain(tokenInfo, chain);
 
     // ── 4. Amount ────────────────────────────────────────────────────────
