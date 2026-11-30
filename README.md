@@ -162,6 +162,11 @@ minara perps order                 # Interactive: symbol → side → size → c
 minara perps order --wallet Bot-1  # Place order on a specific wallet
 minara perps close                 # Close a position: pick from list → market close
 minara perps close --all           # Close all positions at once
+```
+
+> **Market orders:** `perps order -T market`, `perps close` and the `perps ask` quick order are sent as immediate-or-cancel (IOC) limit orders, priced 1% beyond the mark price (or at `--price` if you pass one). They fill immediately or are cancelled. They never sit as a pending trigger. The old `--tpsl` flag is no longer accepted.
+
+```bash
 minara perps cancel                # Cancel an order: pick from open orders list
 minara perps leverage              # Interactive: shows max leverage per asset
 minara perps leverage -s ETH -l 5 --margin isolated  # Non-interactive (asks for confirmation)
@@ -357,7 +362,7 @@ minara config                     # Select "Touch ID" to enable / disable
 
 **Protected operations:** `withdraw`, `send` / `transfer`, `swap`, `receive` / `deposit` (Spot→Perps transfer), `perps deposit`, `perps withdraw`, `perps order`, `perps close`, `perps sweep`, `perps transfer`, `perps leverage`, `perps autopilot` (enable / update / create), `limit-order create`
 
-> **Note:** Touch ID requires macOS with Touch ID hardware. The `--yes` flag does **not** bypass Touch ID. If Touch ID is enabled in your config but the current machine cannot use it (e.g. Linux), fund operations are cancelled instead of silently skipping the check.
+> **Note:** Touch ID requires macOS with Touch ID hardware. The `--yes` flag does **not** bypass Touch ID. If Touch ID is enabled in your config but the current machine cannot use it (e.g. Linux), fund operations are cancelled instead of silently skipping the check. While Touch ID is on, turning off Touch ID or transaction confirmation in `minara config` also requires Touch ID verification.
 
 ## Supported Chains
 
@@ -385,7 +390,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 343 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 362 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests
@@ -397,7 +402,7 @@ npm run test:coverage   # With v8 coverage report
 
 - **Transaction Confirmation** — Mandatory second confirmation before all fund operations, showing full token details and contract addresses (default: enabled, configurable)
 - **Touch ID** — Optional biometric protection for all fund operations (macOS only). A native Swift helper binary is compiled on first use and cached in `~/.minara/`
-- **Token Verification** — Token ticker, name, and full contract address are always displayed before any transaction to prevent wrong-token mistakes
+- **Token Verification** — Token ticker, name, and full contract address are always displayed before any transaction to prevent wrong-token mistakes. `$TICKER` lookups require an exact symbol match. When you have already chosen a chain (or passed `--chain`), only tokens on that chain are offered. If several tokens share a symbol, the picker shows each one's full contract address and market cap, lists the highest market cap first, and warns about same-chain lookalikes. Third-party token names are length-capped and stripped of control characters
 - **Trusted API host only** — requests (including the session token and email login codes) are only sent to `https://*.minara.ai` or localhost; any other configured base URL is refused
 - **Safe terminal output** — token names / symbols, API messages and chat output are stripped of terminal control sequences before display, so third-party metadata cannot rewrite or spoof confirmation screens
 - **Re-login safety** — after an expired session, the original request is only retried if you sign back in to the same account
