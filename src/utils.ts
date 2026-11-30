@@ -480,8 +480,8 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
  */
 export function formatTokenLabel(token: TokenDisplayInfo): string {
   if (!token.symbol) return chalk.yellow(sanitizeTerminal(token.address));
-  const ticker = chalk.bold('$' + sanitizeTerminal(token.symbol));
-  return token.name ? `${ticker} ${chalk.dim('—')} ${sanitizeTerminal(token.name)}` : ticker;
+  const ticker = chalk.bold('$' + cleanTokenText(token.symbol, TOKEN_SYMBOL_MAX));
+  return token.name ? `${ticker} ${chalk.dim('—')} ${cleanTokenText(token.name, TOKEN_NAME_MAX)}` : ticker;
 }
 
 // ─── Transaction confirmation ─────────────────────────────────────────────────
@@ -527,8 +527,8 @@ export async function requireTransactionConfirmation(
     console.log(chalk.dim('  Chain    : ') + chalk.cyan(clean(details.chain)));
   }
   if (token) {
-    const ticker = token.symbol ? '$' + clean(token.symbol) : undefined;
-    const label = [ticker, token.name ? clean(token.name) : undefined].filter(Boolean).join(' — ');
+    const ticker = token.symbol ? '$' + cleanTokenText(token.symbol, TOKEN_SYMBOL_MAX) : undefined;
+    const label = [ticker, token.name ? cleanTokenText(token.name, TOKEN_NAME_MAX) : undefined].filter(Boolean).join(' — ');
     console.log(chalk.dim('  Token    : ') + (label ? chalk.bold(label) : chalk.dim('Unknown token')));
     console.log(chalk.dim('  Address  : ') + chalk.yellow(clean(token.address)));
   }

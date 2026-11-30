@@ -34,6 +34,8 @@ import {
   FILL_COLUMNS,
   SPOT_COLUMNS,
   TRADE_COLUMNS,
+  TOKEN_COLUMNS,
+  STOCK_COLUMNS,
 } from '../../src/formatters.js';
 
 beforeEach(() => {
@@ -424,5 +426,14 @@ describe('terminal sanitization in formatters', () => {
 
   it('formatValue strips control sequences from plain strings', () => {
     expect(formatValue(`safe${ESC}[2Jtext\u202E`)).toBe('safetext');
+  });
+});
+
+describe('token metadata length caps in tables (M-199)', () => {
+  it('truncates long token symbols and stock names', () => {
+    const sym = TOKEN_COLUMNS.find((c) => c.key === 'symbol')!.format!('S'.repeat(80), {});
+    expect(sym.replace(/\u001b\[[0-9;]*m/g, '').length).toBeLessThanOrEqual(24);
+    const name = STOCK_COLUMNS.find((c) => c.key === 'name')!.format!('N'.repeat(200), {});
+    expect(name.replace(/\u001b\[[0-9;]*m/g, '').length).toBeLessThanOrEqual(64);
   });
 });
