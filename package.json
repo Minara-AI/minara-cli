@@ -10,7 +10,8 @@
   },
   "files": [
     "dist",
-    "bin"
+    "bin",
+    "npm-shrinkwrap.json"
   ],
   "scripts": {
     "build": "tsc",
