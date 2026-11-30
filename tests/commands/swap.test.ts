@@ -208,3 +208,21 @@ describe('swap quote preview', () => {
     exitSpy.mockRestore();
   });
 });
+
+describe('swap input validation', () => {
+  it('rejects an invalid --side before looking up the token', async () => {
+    vi.resetModules();
+    const utils = await import('../../src/utils.js');
+    const api = await import('../../src/api/crosschain.js');
+    const { swapCommand } = await import('../../src/commands/swap.js');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+
+    await expect(swapCommand.parseAsync(['-s', 'short', '-t', '$BONK', '-a', '10', '-y'], { from: 'user' }))
+      .rejects.toThrow('exit');
+    expect(vi.mocked(utils.lookupToken)).not.toHaveBeenCalled();
+    expect(vi.mocked(api.swaps)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+});

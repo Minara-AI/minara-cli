@@ -28,8 +28,12 @@ export const swapCommand = new Command('swap')
       }
     }
 
+    if (opts.side !== undefined && !['buy', 'sell'].includes(String(opts.side).toLowerCase())) {
+      throw new Error(`Invalid side: ${opts.side}. Must be "buy" or "sell".`);
+    }
+
     // ── 1. Side ──────────────────────────────────────────────────────────
-    let side: SwapSide = opts.side;
+    let side: SwapSide = opts.side ? (String(opts.side).toLowerCase() as SwapSide) : opts.side;
     if (!side) {
       side = await select({
         message: 'Action:',

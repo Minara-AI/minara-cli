@@ -3,7 +3,7 @@ import { input, select, confirm, number as numberPrompt } from '@inquirer/prompt
 import chalk from 'chalk';
 import * as perpsApi from '../api/perps.js';
 import { requireAuth } from '../config.js';
-import { success, info, warn, spinner, assertApiOk, formatOrderSide, wrapAction, requireTransactionConfirmation, validateAddress } from '../utils.js';
+import { success, info, warn, spinner, assertApiOk, formatOrderSide, wrapAction, requireTransactionConfirmation, validateAddress, sanitizeTerminal } from '../utils.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult, printTable, printKV, POSITION_COLUMNS, FILL_COLUMNS } from '../formatters.js';
 import type { PerpsOrder, PerpSubAccount } from '../types.js';
@@ -567,6 +567,12 @@ const orderCmd = new Command('order')
   .option('--tpsl <type>', 'Trigger type for market orders: tp (take profit) or sl (stop loss)', 'tp')
   .action(wrapAction(async (opts: OrderOpts) => {
     const creds = requireAuth();
+
+    for (const [flag, value] of [['--price', opts.price], ['--size', opts.size]] as const) {
+      if (value !== undefined && !(Number(value) > 0)) {
+        throw new Error(`${flag} must be a positive number`);
+      }
+    }
 
     const resolved = await resolveWallet(creds.accessToken, opts.wallet, 'Place order on which wallet?');
     if (!resolved) return;
@@ -2243,8 +2249,23 @@ const askCmd = new Command('ask')
     const endTime = Date.now();
     const startTime = endTime - hours * 60 * 60 * 1000;
 
-    const marginInput = await input({ message: 'Margin in USD:', default: '1000' });
-    const leverageInput = await input({ message: 'Leverage:', default: '10' });
+    const symbolMeta = assets.find((a) => a.name.toUpperCase() === symbol.toUpperCase());
+    const maxLevForSymbol = symbolMeta?.maxLeverage ?? 50;
+    const marginInput = await input({
+      message: 'Margin in USD:',
+      default: '1000',
+      validate: (v) => (Number(v) > 0 ? true : 'Enter a positive number'),
+    });
+    const leverageInput = await input({
+      message: 'Leverage:',
+      default: '10',
+      validate: (v) => {
+        const n = Number(v);
+        if (!(n >= 1)) return 'Leverage must be a number >= 1';
+        if (n > maxLevForSymbol) return `Max leverage for ${symbol} is ${maxLevForSymbol}x`;
+        return true;
+      },
+    });
 
     const spin = spinner(`Analyzing ${symbol}…`);
     const res = await perpsApi.priceAnalysis(creds.accessToken, {
@@ -2268,7 +2289,8 @@ const askCmd = new Command('ask')
     console.log('');
 
     if (typeof data === 'string') {
-      console.log(data);
+      // AI output is untrusted: keep line breaks, drop terminal control sequences
+      console.log(sanitizeTerminal(data, { multiline: true }));
     } else {
       printKV(data);
     }
@@ -2279,10 +2301,24 @@ const askCmd = new Command('ask')
     const recommendation = extractRecommendation(data, symbol, Number(marginInput), Number(leverageInput));
     if (!recommendation) return;
 
-    const { side, entryPrice, size } = recommendation;
+    // The AI only suggests direction / entry / size. The order itself is a
+    // market order, so bound it by live market data and the user's own inputs.
+    const marginUSD = Number(marginInput);
+    const requestedLev = Number(leverageInput);
+    const quick = buildQuickOrderPlan(recommendation, symbolMeta, marginUSD, requestedLev);
+    if ('error' in quick) {
+      warn(quick.error);
+      info('Place the order manually instead: minara perps order');
+      return;
+    }
+    const { side, entryPrice } = recommendation;
+    const { markPx, size } = quick;
     const sideLabel = side === 'buy' ? chalk.green.bold('LONG') : chalk.red.bold('SHORT');
     console.log(chalk.bold('Quick Order:'));
-    console.log(`  ${sideLabel} ${chalk.bold(symbol)}  |  Entry ~$${entryPrice.toLocaleString()}  |  Size ${size}  |  ${Number(leverageInput)}x`);
+    console.log(`  ${sideLabel} ${chalk.bold(symbol)}  |  Market ~$${markPx.toLocaleString()} (AI entry ~$${entryPrice.toLocaleString()})  |  Size ${size}  |  Notional ~${fmt(size * markPx)}`);
+    if (quick.capped) {
+      warn(`AI-suggested size ${recommendation.size} exceeds margin × leverage (${fmt(marginUSD)} × ${requestedLev}x) — capped to ${size}.`);
+    }
     console.log('');
 
     const doQuick = await confirm({ message: 'Place this order now?', default: false });
@@ -2303,19 +2339,39 @@ const askCmd = new Command('ask')
       return;
     }
 
+    // The order uses the wallet's current leverage setting, not the value typed above
+    const walletLev = orderWallet.address
+      ? (await perpsApi.getUserLeverage(orderWallet.address)).find((l) => l.coin.toUpperCase() === symbol.toUpperCase())
+      : undefined;
+    const walletLevLabel = walletLev ? `${walletLev.leverageValue}x (${walletLev.leverageType})` : 'unknown';
+    if (!walletLev || walletLev.leverageValue !== requestedLev) {
+      warn(`This order uses the wallet's current ${symbol} leverage (${walletLevLabel}), not the ${requestedLev}x used for the analysis.`);
+      info(`Change it first with: minara perps leverage -s ${symbol} -l ${requestedLev}`);
+    }
+
     const isBuy = side === 'buy';
-    const slippagePx = isBuy ? entryPrice * 1.01 : entryPrice * 0.99;
+    // Slippage bound from the live mark price (not the AI's entry price)
+    const slippagePx = isBuy ? markPx * 1.01 : markPx * 0.99;
     const order: PerpsOrder = {
       a: symbol,
       b: isBuy,
       p: slippagePx.toPrecision(5),
       s: String(size),
       r: false,
-      t: { trigger: { triggerPx: String(entryPrice), tpsl: 'tp', isMarket: true } },
+      t: { trigger: { triggerPx: String(markPx), tpsl: 'tp', isMarket: true } },
     };
 
     await requireTransactionConfirmation(
-      `Perps ${isBuy ? 'LONG' : 'SHORT'} ${symbol} · size ${size} @ ~$${entryPrice.toLocaleString()}`,
+      `Perps ${isBuy ? 'LONG' : 'SHORT'} ${symbol} · size ${size} @ Market (~$${markPx.toLocaleString()})`,
+      undefined,
+      {
+        side: isBuy ? 'buy' : 'sell',
+        extra: [
+          ['Wallet', walletText(orderWallet)],
+          ['Size', `${size} ${symbol} (~${fmt(size * markPx)} notional)`],
+          ['Leverage', walletLevLabel],
+        ],
+      },
     );
     await requireTouchId();
 
@@ -2326,6 +2382,47 @@ const askCmd = new Command('ask')
     success(`Order submitted on ${getSubAccountLabel(orderWallet)}!`);
     printTxResult(orderRes.data);
   }));
+
+/** Max allowed gap between the AI entry price and the live mark price for a quick order. */
+const QUICK_ORDER_MAX_DEVIATION = 0.02;
+
+/**
+ * Turn an AI recommendation into a bounded market order plan:
+ * - requires a live mark price (the order executes at market),
+ * - refuses when the AI entry is more than 2% away from it,
+ * - caps size at margin × leverage / mark price (AI size can only go lower),
+ * - floors size to the asset's size decimals.
+ */
+export function buildQuickOrderPlan(
+  rec: { entryPrice: number; size: number },
+  meta: { markPx: number; szDecimals?: number } | undefined,
+  marginUSD: number,
+  leverage: number,
+): { markPx: number; size: number; capped: boolean } | { error: string } {
+  const markPx = meta?.markPx;
+  if (!markPx || !Number.isFinite(markPx) || markPx <= 0) {
+    return { error: 'Could not fetch the current market price — quick order disabled.' };
+  }
+  const deviation = Math.abs(rec.entryPrice - markPx) / markPx;
+  if (!Number.isFinite(deviation) || deviation > QUICK_ORDER_MAX_DEVIATION) {
+    return {
+      error: `AI entry ~$${rec.entryPrice.toLocaleString()} is ${(deviation * 100).toFixed(1)}% away from the current price ~$${markPx.toLocaleString()} — quick order disabled.`,
+    };
+  }
+  if (!(marginUSD > 0) || !(leverage > 0)) {
+    return { error: 'Margin and leverage must be positive numbers.' };
+  }
+  const maxSize = (marginUSD * leverage) / markPx;
+  const capped = rec.size > maxSize;
+  const raw = Math.min(rec.size, maxSize);
+  const decimals = meta?.szDecimals ?? 4;
+  const factor = 10 ** decimals;
+  const size = Math.floor(raw * factor) / factor;
+  if (!(size > 0)) {
+    return { error: 'Resulting position size is too small for this asset.' };
+  }
+  return { markPx, size, capped };
+}
 
 /** Try to extract a tradeable recommendation from the AI analysis response. */
 function extractRecommendation(

@@ -8,7 +8,7 @@ import {
   getDeviceAuthStatus,
 } from '../api/auth.js';
 import { saveCredentials, loadCredentials, loadConfig, saveConfig } from '../config.js';
-import { success, error, info, spinner, openBrowser, unwrapApi, wrapAction } from '../utils.js';
+import { success, error, info, spinner, openBrowser, unwrapApi, wrapAction, sanitizeTerminal } from '../utils.js';
 import { isTouchIdAvailable } from '../touchid.js';
 
 // ─── Login method type ────────────────────────────────────────────────────
@@ -57,7 +57,7 @@ async function loginWithEmail(emailOpt?: string): Promise<void> {
     displayName: user.displayName,
   });
 
-  success(`Welcome${user.displayName ? `, ${user.displayName}` : ''}! Credentials saved to ~/.minara/`);
+  success(`Welcome${user.displayName ? `, ${sanitizeTerminal(user.displayName)}` : ''}! Credentials saved to ~/.minara/`);
 }
 
 // ─── Device login flow (RFC 8628) ─────────────────────────────────────────
@@ -79,20 +79,24 @@ async function loginWithDevice(): Promise<void> {
   console.log('');
   console.log(chalk.bold('To complete login:'));
   console.log('');
-  console.log(`  1. Visit: ${chalk.cyan(verification_url)}`);
-  console.log(`  2. Enter code: ${chalk.bold.yellow(user_code)}`);
+  // Server-supplied timings: guard against 0 / missing values (hot polling loop)
+  const expiresInSec = Number.isFinite(expires_in) && expires_in > 0 ? Math.min(expires_in, 3600) : 600;
+  const intervalSec = Number.isFinite(interval) && interval >= 1 ? Math.min(interval, 60) : 5;
+
+  console.log(`  1. Visit: ${chalk.cyan(sanitizeTerminal(verification_url))}`);
+  console.log(`  2. Enter code: ${chalk.bold.yellow(sanitizeTerminal(user_code))}`);
   console.log('');
-  info(`Waiting for authentication (expires in ${Math.floor(expires_in / 60)} minutes)...`);
+  info(`Waiting for authentication (expires in ${Math.floor(expiresInSec / 60)} minutes)...`);
   info(chalk.dim('(Press Ctrl+C to cancel)'));
   console.log('');
 
   // Try to open browser
-  openBrowser(`${verification_url}?user_code=${user_code}`);
+  openBrowser(`${verification_url}?user_code=${encodeURIComponent(user_code)}`);
 
   // Poll for completion
   const startTime = Date.now();
-  const expiresAt = startTime + expires_in * 1000;
-  let pollInterval = interval * 1000;
+  const expiresAt = startTime + expiresInSec * 1000;
+  const pollInterval = intervalSec * 1000;
 
   while (Date.now() < expiresAt) {
     await new Promise((r) => setTimeout(r, pollInterval));
@@ -121,8 +125,8 @@ async function loginWithDevice(): Promise<void> {
       });
 
       success('Login successful! Credentials saved to ~/.minara/');
-      if (user.displayName) console.log(chalk.dim(`  Welcome, ${user.displayName}`));
-      if (user.email) console.log(chalk.dim(`  ${user.email}`));
+      if (user.displayName) console.log(chalk.dim(`  Welcome, ${sanitizeTerminal(user.displayName)}`));
+      if (user.email) console.log(chalk.dim(`  ${sanitizeTerminal(user.email)}`));
       return;
     }
 

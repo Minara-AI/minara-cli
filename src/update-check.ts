@@ -49,7 +49,8 @@ export async function checkForUpdate(currentVersion: string): Promise<string | n
   try {
     // Use cache to avoid hitting npm on every invocation
     const cached = readCache();
-    if (cached && Date.now() - cached.checkedAt < CHECK_INTERVAL_MS) {
+    if (cached && typeof cached.latest === 'string' && /^\d+\.\d+\.\d+/.test(cached.latest)
+      && Date.now() - cached.checkedAt < CHECK_INTERVAL_MS) {
       return isNewer(cached.latest, currentVersion)
         ? formatNotice(currentVersion, cached.latest)
         : null;
@@ -66,7 +67,8 @@ export async function checkForUpdate(currentVersion: string): Promise<string | n
 
     if (!res.ok) return null;
     const { version: latest } = (await res.json()) as { version: string };
-    if (!latest) return null;
+    // Only accept a plain semver string (it is printed to the terminal)
+    if (typeof latest !== 'string' || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(latest)) return null;
 
     writeCache({ latest, checkedAt: Date.now() });
 

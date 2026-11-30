@@ -3,7 +3,7 @@ import chalk from 'chalk';
 import * as perpsApi from '../api/perps.js';
 import { get } from '../api/client.js';
 import { requireAuth } from '../config.js';
-import { spinner, wrapAction } from '../utils.js';
+import { spinner, wrapAction, sanitizeTerminal } from '../utils.js';
 import { printKV, printTable, SPOT_COLUMNS, POSITION_COLUMNS } from '../formatters.js';
 
 // ─── spot ────────────────────────────────────────────────────────────────
@@ -26,7 +26,7 @@ async function showSpotAssets(token: string): Promise<void> {
     console.log('');
     console.log(chalk.bold('Spot Wallet Assets:'));
     console.log(chalk.dim('  Could not fetch spot assets.'));
-    if (res.error?.message) console.log(chalk.dim(`  ${res.error.message}`));
+    if (res.error?.message) console.log(chalk.dim(`  ${sanitizeTerminal(res.error.message)}`));
     console.log('');
     return;
   }
@@ -157,7 +157,7 @@ async function showPerpsAssets(token: string): Promise<void> {
 
   if (!res.success || !res.data) {
     console.log(chalk.dim('  Could not fetch perps account.'));
-    if (res.error?.message) console.log(chalk.dim(`  ${res.error.message}`));
+    if (res.error?.message) console.log(chalk.dim(`  ${sanitizeTerminal(res.error.message)}`));
     return;
   }
 

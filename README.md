@@ -187,7 +187,7 @@ minara perps ask                   # AI analysis → optional quick order
 >
 > **Autopilot:** When autopilot is ON for a wallet, manual order placement on that wallet is blocked to prevent conflicts with AI-managed trades. Turn off autopilot first via `minara perps autopilot`.
 >
-> **Ask AI → Quick Order:** After the AI analysis, you can instantly place a market order based on the recommended direction, entry price, and position size — no need to re-enter parameters.
+> **Ask AI → Quick Order:** After the AI analysis, you can instantly place a market order in the recommended direction. The order is priced from the live market (not the AI's entry), its size is capped at your margin × leverage, it is disabled if the AI entry is more than 2% away from the current price, and it uses the wallet's current leverage setting (shown in the confirmation).
 
 ### Limit Orders
 
@@ -385,7 +385,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 337 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 343 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests
