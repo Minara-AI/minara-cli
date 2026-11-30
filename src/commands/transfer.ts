@@ -45,7 +45,7 @@ export const transferCommand = new Command('transfer')
       message: 'Token (address or ticker, native = 0x0…0):',
       validate: (v) => (v.length > 0 ? true : 'Token is required'),
     });
-    const tokenInfo = await lookupToken(tokenInput);
+    const tokenInfo = await lookupToken(tokenInput, { chain });
     assertTokenOnChain(tokenInfo, chain);
 
     // ── 3. Amount ────────────────────────────────────────────────────────

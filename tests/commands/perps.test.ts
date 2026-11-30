@@ -985,7 +985,7 @@ describe('perps ask quick order', () => {
     expect(vi.mocked(perpsApi.placeOrders)).toHaveBeenCalledOnce();
     const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
     expect(order).toMatchObject({ a: 'ETH', b: true, s: '2.8571', p: (3500 * 1.01).toPrecision(5) });
-    expect(order.t).toEqual({ trigger: { triggerPx: '3500', tpsl: 'tp', isMarket: true } });
+    expect(order.t).toEqual({ limit: { tif: 'Ioc' } });
     expect(vi.mocked(utils.requireTransactionConfirmation)).toHaveBeenCalledOnce();
   });
 
@@ -1000,5 +1000,79 @@ describe('perps ask quick order', () => {
 
     expect(mockConfirm).not.toHaveBeenCalled();
     expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+  });
+});
+
+// ─── close / order / sweep execution fixes (M-172, PR #13) ──────────────
+
+describe('perps close / order execution', () => {
+  // Hyperliquid raw clearinghouse shape, as returned for sub-accounts
+  const HL_RAW_SUMMARY = {
+    marginSummary: { accountValue: '1200', totalNtlPos: '1750', totalMarginUsed: '175' },
+    withdrawable: '1000',
+    assetPositions: [
+      { type: 'oneWay', position: { coin: 'ETH', szi: '0.5', entryPx: '3400', unrealizedPnl: '50', leverage: { type: 'cross', value: 10 } } },
+    ],
+  };
+
+  beforeEach(() => {
+    vi.resetModules();
+    mockRequireAuth.mockReturnValue({ accessToken: 'test-token' });
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT] as never });
+    mockGetAssetMeta.mockResolvedValue([{ name: 'ETH', maxLeverage: 50, szDecimals: 4, markPx: 3500 }]);
+    vi.mocked(perpsApi.getAccountSummary).mockResolvedValue({ success: true, data: HL_RAW_SUMMARY as never });
+    vi.mocked(perpsApi.getSubAccountSummary).mockResolvedValue({ success: true, data: HL_RAW_SUMMARY as never });
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue({ success: true, data: {} as never });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  it('close: finds positions in the raw assetPositions shape and sends a reduce-only IOC order', async () => {
+    const cmd = await getCmd('close');
+    await cmd.parseAsync(['-s', 'ETH', '-y'], { from: 'user' });
+
+    expect(vi.mocked(perpsApi.placeOrders)).toHaveBeenCalledOnce();
+    const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
+    // Closing a long = sell, reduce-only, bounded 1% below mark, immediate-or-cancel
+    expect(order).toMatchObject({ a: 'ETH', b: false, r: true, s: '0.5', p: (3500 * 0.99).toPrecision(5) });
+    expect(order.t).toEqual({ limit: { tif: 'Ioc' } });
+  });
+
+  it('order: a market order is sent as an IOC limit order, not a TP/SL trigger', async () => {
+    const cmd = await getCmd('order');
+    await cmd.parseAsync(['-S', 'long', '-s', 'ETH', '-z', '0.1', '-y'], { from: 'user' });
+
+    const order = vi.mocked(perpsApi.placeOrders).mock.calls[0][1].orders[0];
+    expect(order).toMatchObject({ a: 'ETH', b: true, s: '0.1', p: (3500 * 1.01).toPrecision(5) });
+    expect(order.t).toEqual({ limit: { tif: 'Ioc' } });
+  });
+
+  it('order: --tpsl is rejected instead of silently becoming a market fill', async () => {
+    const cmd = await getCmd('order');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+
+    await expect(cmd.parseAsync(['-S', 'short', '-s', 'ETH', '-z', '0.1', '--tpsl', 'sl', '-y'], { from: 'user' }))
+      .rejects.toThrow('exit');
+    expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('sweep: uses the live withdrawable balance, not the cached wallet equity', async () => {
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT, WALLET_SUB1] as never });
+    mockGetStrategies.mockResolvedValue({ success: true, data: [] as never });
+    // Cached list says 300 equity, but live summary: all equity is margin, nothing withdrawable
+    vi.mocked(perpsApi.getSubAccountSummary).mockResolvedValue({
+      success: true,
+      data: { marginSummary: { accountValue: '300', totalNtlPos: '0', totalMarginUsed: '300' }, withdrawable: '0', assetPositions: [] } as never,
+    });
+    mockSelect.mockResolvedValueOnce(WALLET_SUB1 as never);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+
+    const cmd = await getCmd('sweep');
+    await cmd.parseAsync(['-y'], { from: 'user' });
+
+    expect(mockSweepFunds).not.toHaveBeenCalled();
+    expect(logs.join('\n')).toContain('nothing withdrawable');
   });
 });

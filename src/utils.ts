@@ -298,20 +298,53 @@ function chainGasRank(chain?: string): number {
   return CHAIN_GAS_RANK[chain.toLowerCase()] ?? 30;
 }
 
+// Third-party token metadata is shown in prompts, confirmations and agent
+// context: cap its length so it can't carry long injected text (M-199).
+export const TOKEN_SYMBOL_MAX = 24;
+export const TOKEN_NAME_MAX = 64;
+
+/** Sanitize + length-cap a third-party token symbol / name for display. */
+export function cleanTokenText(value: unknown, max: number): string {
+  return truncate(sanitizeTerminal(value), max);
+}
+
+function formatCompactUsd(n: unknown): string {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return 'n/a';
+  if (v >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (v >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
+  if (v >= 1e3) return `$${(v / 1e3).toFixed(1)}K`;
+  return `$${v.toFixed(0)}`;
+}
+
+export interface LookupTokenOptions {
+  /** Only consider candidates on this chain (already chosen by the user or via --chain). */
+  chain?: Chain;
+}
+
 /**
  * Look up token metadata by address, ticker, or name.
  *
- * - Input starting with `$` (e.g. `$BONK`) is treated as an exact ticker
- *   search. Results are filtered to those whose symbol matches (case-insensitive).
+ * - Input starting with `$` (e.g. `$BONK`) is an exact ticker search: only
+ *   results whose symbol matches exactly are considered. If none match, this
+ *   throws instead of falling back to fuzzy results (M-191 / M-291).
  * - Otherwise the raw input is sent to the search API and may match by
- *   address, ticker, or name.
+ *   address, ticker, or name. A single result is only accepted silently when
+ *   its address or symbol matches the input exactly.
+ * - When `opts.chain` is given, candidates on other chains are dropped
+ *   (EVM native placeholders 0x0…0 / 0xE…E are chain-agnostic and kept).
  *
- * When multiple candidates remain the user is prompted to disambiguate.
- * The returned `address` is always the resolved contract address.
+ * When several candidates remain the user is prompted to pick one. Choices
+ * show the full contract address and market cap, sorted by chain gas cost
+ * and then market cap, with a warning when one chain has several tokens
+ * using the same symbol.
  */
-export async function lookupToken(tokenInput: string): Promise<TokenDisplayInfo> {
-  const isTicker = tokenInput.startsWith('$');
-  const keyword = isTicker ? tokenInput.slice(1) : tokenInput;
+export async function lookupToken(tokenInput: string, opts: LookupTokenOptions = {}): Promise<TokenDisplayInfo> {
+  const trimmed = tokenInput.trim();
+  const isTicker = trimmed.startsWith('$');
+  const keyword = isTicker ? trimmed.slice(1) : trimmed;
+  const kw = keyword.toLowerCase();
+  const wantChain = opts.chain;
 
   const spin = spinner('Looking up token…');
   try {
@@ -323,81 +356,118 @@ export async function lookupToken(tokenInput: string): Promise<TokenDisplayInfo>
       throw new Error(res.error?.message ?? 'Failed to lookup token');
     }
     if (!res.data || res.data.length === 0) {
-      throw new Error(`Unknown token: ${tokenInput}`);
+      throw new Error(`Unknown token: ${sanitizeTerminal(tokenInput)}`);
     }
 
     // Token symbol / name are third-party metadata — strip control sequences
-    // before they reach any prompt or confirmation screen.
+    // and cap their length before they reach any prompt or confirmation.
     let tokens = res.data.map((t) => ({
       ...t,
-      symbol: t.symbol === undefined || t.symbol === null ? t.symbol : sanitizeTerminal(t.symbol),
-      name: t.name === undefined || t.name === null ? t.name : sanitizeTerminal(t.name),
+      symbol: t.symbol === undefined || t.symbol === null ? t.symbol : cleanTokenText(t.symbol, TOKEN_SYMBOL_MAX),
+      name: t.name === undefined || t.name === null ? t.name : cleanTokenText(t.name, TOKEN_NAME_MAX),
     }));
 
+    const toInfo = (t: typeof tokens[number]): TokenDisplayInfo => {
+      const placeholder = !!t.address && EVM_NATIVE_PLACEHOLDER_RE.test(t.address);
+      const chain = placeholder && wantChain ? wantChain : t.chain;
+      return {
+        symbol: t.symbol,
+        name: t.name ?? displayChain(chain),
+        address: t.address ?? resolveNativeAddress(chain),
+        chain,
+      };
+    };
+    const onWantedChain = (t: typeof tokens[number]) =>
+      !wantChain
+      || normalizeChain(t.chain) === wantChain
+      || (!!t.address && EVM_NATIVE_PLACEHOLDER_RE.test(t.address));
+    const chainList = (list: typeof tokens) =>
+      [...new Set(list.map((t) => displayChain(t.chain)).filter(Boolean))].join(', ');
+
+    // ── Exact ticker: never fall back to fuzzy matches ──────────────────
     if (isTicker) {
-      const filtered = tokens.filter(
-        (t) => t.symbol?.toLowerCase() === keyword.toLowerCase(),
-      );
-      if (filtered.length > 0) tokens = filtered;
-    }
-
-    if (!isTicker) {
-      const exact = tokens.find(
-        (t) => t.address?.toLowerCase() === keyword.toLowerCase(),
-      );
-      if (exact) {
-        return { symbol: exact.symbol, name: exact.name ?? displayChain(exact.chain), address: exact.address ?? resolveNativeAddress(exact.chain), chain: exact.chain };
+      const exactSym = tokens.filter((t) => t.symbol?.toLowerCase() === kw);
+      if (exactSym.length === 0) {
+        const similar = tokens.slice(0, 5)
+          .map((t) => `$${t.symbol ?? '?'} (${displayChain(t.chain) || 'unknown chain'})`)
+          .join(', ');
+        throw new Error(
+          `No token with the exact symbol $${sanitizeTerminal(keyword)} was found.`
+          + (similar ? ` Similar results: ${similar}.` : '')
+          + ' Use the contract address to be sure.',
+        );
       }
+      tokens = exactSym;
     }
 
+    // ── Restrict to the chain the user already chose ────────────────────
+    if (wantChain) {
+      const filtered = tokens.filter(onWantedChain);
+      if (filtered.length === 0) {
+        throw new Error(
+          `${sanitizeTerminal(trimmed)} was not found on ${displayChain(wantChain)}`
+          + (chainList(tokens) ? ` (found on: ${chainList(tokens)})` : '')
+          + '. Pick the token on the intended chain or change the chain.',
+        );
+      }
+      tokens = filtered;
+    }
+
+    // ── Exact address match (prefer the requested chain) ────────────────
+    if (!isTicker) {
+      const exact = tokens.filter((t) => t.address?.toLowerCase() === kw);
+      if (exact.length === 1) return toInfo(exact[0]);
+      if (exact.length > 1) tokens = exact; // same address on several chains → let the user pick
+    }
+
+    // ── Single result: only accept silently on an exact symbol/address match
     if (tokens.length === 1) {
       const t = tokens[0];
-      return { symbol: t.symbol, name: t.name ?? displayChain(t.chain), address: t.address ?? resolveNativeAddress(t.chain), chain: t.chain };
+      if (t.symbol?.toLowerCase() === kw || t.address?.toLowerCase() === kw) {
+        return toInfo(t);
+      }
+      // otherwise fall through and show it for explicit confirmation
     }
 
-    // Check if all results share the same symbol → multi-chain scenario
-    const uniqueSymbols = new Set(tokens.map((t) => t.symbol?.toLowerCase()));
-    if (uniqueSymbols.size === 1) {
-      const sorted = [...tokens].sort((a, b) => chainGasRank(a.chain) - chainGasRank(b.chain));
-      info(`$${sorted[0].symbol} is available on ${sorted.length} chains`);
-      const selected = await select<typeof sorted[number]>({
-        message: 'Select chain:',
-        choices: sorted.map((t, i) => {
-          const chainName = displayChain(t.chain);
-          const addr = t.address
-            ? chalk.dim(` · ${t.address.slice(0, 10)}…${t.address.slice(-6)}`)
-            : chalk.dim(' · native token');
-          const tag = i === 0 ? chalk.green(' (lowest gas)') : '';
-          return { name: `${chalk.cyan(chainName)}${tag}${addr}`, value: t };
-        }),
-      });
-      return {
-        symbol: selected.symbol,
-        name: selected.name ?? displayChain(selected.chain),
-        address: selected.address ?? resolveNativeAddress(selected.chain),
-        chain: selected.chain,
-      };
+    // ── Pick from candidates ─────────────────────────────────────────────
+    const mcap = (t: typeof tokens[number]) => {
+      const v = Number(t.marketCap);
+      return Number.isFinite(v) ? v : -1;
+    };
+    const sorted = [...tokens].sort(
+      (a, b) => chainGasRank(a.chain) - chainGasRank(b.chain) || mcap(b) - mcap(a),
+    );
+    const perChain = new Map<string, number>();
+    for (const t of sorted) {
+      const c = normalizeChain(t.chain) ?? String(t.chain ?? '');
+      perChain.set(c, (perChain.get(c) ?? 0) + 1);
+    }
+    const crowded = [...perChain.entries()].filter(([, n]) => n > 1);
+    const sameSymbol = new Set(sorted.map((t) => t.symbol?.toLowerCase())).size === 1;
+
+    if (sameSymbol && sorted.length > 1) {
+      info(`$${sorted[0].symbol} matches ${sorted.length} tokens`);
+    } else {
+      info(`Found ${sorted.length} token${sorted.length === 1 ? '' : 's'} matching "${sanitizeTerminal(trimmed)}"`);
+    }
+    for (const [c, n] of crowded) {
+      warn(`${n} different tokens use this symbol on ${displayChain(c)} — check the full contract address and market cap.`);
     }
 
-    info(`Found ${tokens.length} tokens matching "${tokenInput}"`);
-    const selected = await select<typeof tokens[number]>({
-      message: 'Select the correct token:',
-      choices: tokens.map((t) => {
+    const firstChainUnique = (perChain.get(normalizeChain(sorted[0].chain) ?? String(sorted[0].chain ?? '')) ?? 0) === 1;
+    const selected = await select<typeof sorted[number]>({
+      message: sameSymbol ? 'Select token (check the contract address):' : 'Select the correct token:',
+      choices: sorted.map((t, i) => {
         const sym = t.symbol ? chalk.bold('$' + t.symbol) : '?';
         const chainName = displayChain(t.chain);
-        const label = t.name || chainName;
-        const desc = label ? ` — ${label}` : '';
-        const chainTag = chainName && chainName !== label ? chalk.dim(` [${chainName}]`) : '';
-        const addr = t.address ? `\n    ${chalk.yellow(t.address)}` : chalk.dim('\n    (native token)');
-        return { name: `${sym}${desc}${chainTag}${addr}`, value: t };
+        const name = t.name ? ` — ${t.name}` : '';
+        const tag = sameSymbol && i === 0 && firstChainUnique ? chalk.green(' (lowest gas)') : '';
+        const addr = t.address ? chalk.yellow(t.address) : chalk.dim('(native token)');
+        const mc = chalk.dim(`MC ${formatCompactUsd(t.marketCap)}`);
+        return { name: `${sym}${name} ${chalk.cyan(`[${chainName}]`)}${tag}  ${mc}\n    ${addr}`, value: t };
       }),
     });
-    return {
-      symbol: selected.symbol,
-      name: selected.name ?? displayChain(selected.chain),
-      address: selected.address ?? resolveNativeAddress(selected.chain),
-      chain: selected.chain,
-    };
+    return toInfo(selected);
   } catch (err) {
     spin.stop();
     throw err;
@@ -410,8 +480,8 @@ export async function lookupToken(tokenInput: string): Promise<TokenDisplayInfo>
  */
 export function formatTokenLabel(token: TokenDisplayInfo): string {
   if (!token.symbol) return chalk.yellow(sanitizeTerminal(token.address));
-  const ticker = chalk.bold('$' + sanitizeTerminal(token.symbol));
-  return token.name ? `${ticker} ${chalk.dim('—')} ${sanitizeTerminal(token.name)}` : ticker;
+  const ticker = chalk.bold('$' + cleanTokenText(token.symbol, TOKEN_SYMBOL_MAX));
+  return token.name ? `${ticker} ${chalk.dim('—')} ${cleanTokenText(token.name, TOKEN_NAME_MAX)}` : ticker;
 }
 
 // ─── Transaction confirmation ─────────────────────────────────────────────────
@@ -457,8 +527,8 @@ export async function requireTransactionConfirmation(
     console.log(chalk.dim('  Chain    : ') + chalk.cyan(clean(details.chain)));
   }
   if (token) {
-    const ticker = token.symbol ? '$' + clean(token.symbol) : undefined;
-    const label = [ticker, token.name ? clean(token.name) : undefined].filter(Boolean).join(' — ');
+    const ticker = token.symbol ? '$' + cleanTokenText(token.symbol, TOKEN_SYMBOL_MAX) : undefined;
+    const label = [ticker, token.name ? cleanTokenText(token.name, TOKEN_NAME_MAX) : undefined].filter(Boolean).join(' — ');
     console.log(chalk.dim('  Token    : ') + (label ? chalk.bold(label) : chalk.dim('Unknown token')));
     console.log(chalk.dim('  Address  : ') + chalk.yellow(clean(token.address)));
   }

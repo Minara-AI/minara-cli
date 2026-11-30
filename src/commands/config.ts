@@ -3,8 +3,24 @@ import { input, select, confirm } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { loadConfig, saveConfig, getMinaraDir, DEFAULT_BASE_URL } from '../config.js';
 import { success, info, warn, wrapAction, sanitizeTerminal } from '../utils.js';
-import { isTouchIdAvailable } from '../touchid.js';
+import { platform } from 'node:os';
+import { isTouchIdAvailable, requireTouchId } from '../touchid.js';
 import { isTrustedBaseUrl } from '../api/client.js';
+
+/**
+ * Turning off Touch ID or transaction confirmation lowers the protection on
+ * fund operations, so it must be approved with Touch ID when Touch ID is
+ * active on this Mac (M-250 / M-254 / M-278). On other platforms Touch ID
+ * cannot run (fund operations already fail closed there), so the user must
+ * still be able to switch it off.
+ *
+ * `requireTouchId()` exits the process if verification fails or is cancelled.
+ */
+async function approveLoweringProtection(touchIdEnabled: boolean | undefined): Promise<void> {
+  if (!touchIdEnabled || platform() !== 'darwin') return;
+  info('Touch ID is enabled — verify to change this protection.');
+  await requireTouchId();
+}
 
 export const configCommand = new Command('config')
   .description('View or update CLI configuration')
@@ -61,6 +77,7 @@ export const configCommand = new Command('config')
             default: false,
           });
           if (disable) {
+            await approveLoweringProtection(config.touchId);
             saveConfig({ touchId: false });
             success('Touch ID protection disabled.');
           }
@@ -103,6 +120,7 @@ export const configCommand = new Command('config')
             default: false,
           });
           if (disable) {
+            await approveLoweringProtection(config.touchId);
             saveConfig({ confirmBeforeTransaction: false });
             success('Transaction confirmation disabled.');
             warn('Fund-related operations will no longer require a second confirmation.');

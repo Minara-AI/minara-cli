@@ -7,7 +7,7 @@
 import chalk from 'chalk';
 import Table from 'cli-table3';
 import type { CrossChainSwapsSimulateResultDto, CrossChainSwapsSimulateErrorDto } from './types.js';
-import { sanitizeTerminal, sanitizeDeep } from './utils.js';
+import { sanitizeTerminal, sanitizeDeep, cleanTokenText, TOKEN_SYMBOL_MAX, TOKEN_NAME_MAX } from './utils.js';
 
 // ─── Wei / BigInt formatting ──────────────────────────────────────────────
 
@@ -317,7 +317,7 @@ export function printTxResult(data: unknown): void {
 
 /** Spot wallet assets (WalletAsset[]) */
 export const SPOT_COLUMNS: ColumnDef[] = [
-  { key: 'tokenSymbol', label: 'Token', format: (v) => chalk.bold(String(v ?? '—')) },
+  { key: 'tokenSymbol', label: 'Token', format: (v) => chalk.bold(v == null ? '—' : cleanTokenText(v, TOKEN_SYMBOL_MAX)) },
   { key: 'chainId', label: 'Chain', format: (v) => {
     const s = String(v ?? '—');
     return chalk.cyan(s.charAt(0).toUpperCase() + s.slice(1));
@@ -444,7 +444,7 @@ function compactUsd(v: unknown): string {
 
 /** Trending / search tokens (TokenInfo[]) */
 export const TOKEN_COLUMNS: ColumnDef[] = [
-  { key: 'symbol', label: 'Symbol', format: (v) => chalk.bold(String(v ?? '—')) },
+  { key: 'symbol', label: 'Symbol', format: (v) => chalk.bold(v == null ? '—' : cleanTokenText(v, TOKEN_SYMBOL_MAX)) },
   { key: 'chain', label: 'Chain', format: (v) => v ? chalk.cyan(String(v)) : chalk.dim('—') },
   { key: 'price', label: 'Price', format: (v) => formatValue(v, 'price') },
   { key: 'priceChange24H', label: '24h %', format: (v) => formatValue(v, 'change') },
@@ -453,8 +453,8 @@ export const TOKEN_COLUMNS: ColumnDef[] = [
 ];
 
 export const STOCK_COLUMNS: ColumnDef[] = [
-  { key: 'symbol', label: 'Symbol', format: (v) => chalk.bold(String(v ?? '—')) },
-  { key: 'name', label: 'Name' },
+  { key: 'symbol', label: 'Symbol', format: (v) => chalk.bold(v == null ? '—' : cleanTokenText(v, TOKEN_SYMBOL_MAX)) },
+  { key: 'name', label: 'Name', format: (v) => (v == null ? chalk.dim('—') : cleanTokenText(v, TOKEN_NAME_MAX)) },
   { key: 'price', label: 'Price', format: (v) => formatValue(v, 'price') },
   { key: 'priceChange24H', label: '24h %', format: (v) => formatValue(v, 'change') },
   { key: 'volume24H', label: 'Volume 24h', format: compactUsd },

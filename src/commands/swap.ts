@@ -49,14 +49,14 @@ export const swapCommand = new Command('swap')
       message: 'Token (contract address or ticker):',
       validate: (v) => (v.length > 0 ? true : 'Please enter a token address or ticker'),
     });
-    const tokenInfo = await lookupToken(tokenInput);
-
     // ── 3. Chain (use explicit flag or derive from token) ────────────────
     let chain: Chain | undefined = opts.chain ? normalizeChain(opts.chain) : undefined;
     if (opts.chain && !chain) {
       warn(`Unsupported chain: ${opts.chain}`);
       return;
     }
+    // With --chain, only candidates on that chain are offered
+    const tokenInfo = await lookupToken(tokenInput, { chain });
     if (chain) {
       assertTokenOnChain(tokenInfo, chain);
     } else {
