@@ -1,5 +1,6 @@
 import { loadConfig } from '../config.js';
 import type { ApiResponse } from '../types.js';
+import { sanitizeDeep, sanitizeTerminal } from '../sanitize.js';
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 
@@ -116,14 +117,18 @@ async function requestImpl<T>(
     const text = await res.text();
     let json: unknown;
     try {
-      json = JSON.parse(text);
+      // Every string in a response is untrusted (token metadata, names, AI
+      // text…): strip terminal control sequences once, at the boundary, so
+      // no display path can forget. Line breaks are kept (multiline mode).
+      json = sanitizeDeep(JSON.parse(text), { multiline: true });
     } catch {
       // non-JSON response
+      const clean = sanitizeTerminal(text, { multiline: true });
       if (!res.ok) {
-        return { success: false, error: { code: res.status, message: text || res.statusText } };
+        return { success: false, error: { code: res.status, message: clean || res.statusText } };
       }
       // Non-JSON success response — wrap the text as data
-      return { success: true, data: text as T };
+      return { success: true, data: clean as T };
     }
 
     if (!res.ok) {

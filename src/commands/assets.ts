@@ -119,7 +119,7 @@ async function showPerpsAssets(token: string): Promise<void> {
     console.log(chalk.bold(`Perps Wallets (${wallets.length}):`));
 
     for (const w of wallets) {
-      const name = String(w.name ?? 'Unnamed');
+      const name = sanitizeTerminal(w.name ?? 'Unnamed');
       const def = w.isDefault ? chalk.cyan(' (default)') : '';
 
       console.log('');

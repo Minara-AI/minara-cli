@@ -3,7 +3,7 @@ import { input, select, confirm, number as numberPrompt } from '@inquirer/prompt
 import chalk from 'chalk';
 import * as loApi from '../api/limitorder.js';
 import { requireAuth } from '../config.js';
-import { success, info, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, formatTokenLabel, parseChainOption, assertTokenOnChain } from '../utils.js';
+import { success, info, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, formatTokenLabel, parseChainOption, assertTokenOnChain, sanitizeTerminal } from '../utils.js';
 import type { Chain } from '../types.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult, printTable, LIMIT_ORDER_COLUMNS } from '../formatters.js';
@@ -95,7 +95,7 @@ const createCmd = new Command('create')
     console.log(`  Chain     : ${chalk.cyan(chain)}`);
     console.log(`  Side      : ${side}`);
     console.log(`  Token     : ${formatTokenLabel(tokenInfo)}`);
-    console.log(`  Address   : ${chalk.yellow(tokenInfo.address)}`);
+    console.log(`  Address   : ${chalk.yellow(sanitizeTerminal(tokenInfo.address))}`);
     console.log(`  Condition : price ${priceCondition} $${targetPrice}`);
     console.log(`  Amount    : $${amount}`);
     console.log(`  Expires   : ${new Date(expiredAt * 1000).toLocaleString()}`);

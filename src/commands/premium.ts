@@ -5,7 +5,7 @@ import * as paymentApi from '../api/payment.js';
 import { getCurrentUser } from '../api/auth.js';
 import { requireAuth } from '../config.js';
 import { success, info, warn, spinner, assertApiOk, wrapAction } from '../utils.js';
-import { openBrowser } from '../utils.js';
+import { openBrowser, sanitizeTerminal } from '../utils.js';
 import { printKV, printTable, isRawJson } from '../formatters.js';
 import type { PaymentPlan } from '../types.js';
 
@@ -234,7 +234,7 @@ const subscribeCmd = new Command('subscribe')
     const selectedPlanId = await select({
       message: 'Select a plan:',
       choices: activePlans.map((p) => ({
-        name: `${p.name} (${p.interval === 'month' ? 'Monthly' : 'Yearly'}) — ${formatPrice(p)}  [${formatCredits(p.rules)} credits, ${p.rules.limitWorkflows ?? 0} workflows]`,
+        name: `${sanitizeTerminal(p.name)} (${p.interval === 'month' ? 'Monthly' : 'Yearly'}) — ${formatPrice(p)}  [${formatCredits(p.rules)} credits, ${p.rules.limitWorkflows ?? 0} workflows]`,
         value: p._id,
       })),
     });
@@ -254,7 +254,7 @@ const subscribeCmd = new Command('subscribe')
     const priceStr = `$${selectedPlan.price}/${selectedPlan.interval === 'month' ? 'mo' : 'yr'}`;
     console.log('');
     console.log(chalk.bold('Order Summary:'));
-    console.log(`  Plan    : ${chalk.bold(selectedPlan.name)} (${selectedPlan.interval === 'month' ? 'Monthly' : 'Yearly'})`);
+    console.log(`  Plan    : ${chalk.bold(sanitizeTerminal(selectedPlan.name))} (${selectedPlan.interval === 'month' ? 'Monthly' : 'Yearly'})`);
     console.log(`  Price   : ${chalk.bold(priceStr)}`);
     console.log(`  Payment : ${payMethod === 'stripe' ? 'Credit Card (Stripe)' : 'Crypto (USDC)'}`);
     console.log('');
@@ -291,7 +291,7 @@ async function handleStripeCheckout(token: string, planId: string): Promise<void
     success('Checkout session created!');
     console.log('');
     console.log(chalk.dim('  Opening browser for payment…'));
-    console.log(chalk.cyan(`  ${url}`));
+    console.log(chalk.cyan(`  ${sanitizeTerminal(url)}`));
     console.log('');
     openBrowser(url);
     info('Complete the payment in your browser. Your subscription will activate automatically.');
@@ -315,7 +315,7 @@ async function handleCryptoCheckout(token: string, planId: string): Promise<void
     success('Crypto checkout created!');
     console.log('');
     console.log(chalk.dim('  Opening browser for crypto payment…'));
-    console.log(chalk.cyan(`  ${url}`));
+    console.log(chalk.cyan(`  ${sanitizeTerminal(url)}`));
     console.log('');
     openBrowser(url);
     info('Complete the crypto payment in your browser. Your subscription will activate after confirmation.');

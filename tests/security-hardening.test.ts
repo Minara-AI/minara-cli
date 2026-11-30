@@ -229,3 +229,10 @@ describe('requireTouchId', () => {
     expect(exitSpy).toHaveBeenCalledWith(1);
   });
 });
+
+describe('sanitizeDeep multiline option', () => {
+  it('keeps \\n in values when multiline, but keys stay single-line', () => {
+    expect(sanitizeDeep({ 'a\nb': 'x\r\ny\u001b[2K' }, { multiline: true })).toEqual({ 'a b': 'x\ny' });
+    expect(sanitizeDeep({ k: 'x\ny' })).toEqual({ k: 'x y' });
+  });
+});

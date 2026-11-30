@@ -23,14 +23,14 @@ function getSubAccountId(w: PerpSubAccount): string {
 }
 
 function getSubAccountLabel(w: PerpSubAccount): string {
-  const name = w.name ?? 'Unnamed';
+  const name = sanitizeTerminal(w.name ?? 'Unnamed');
   const def = w.isDefault ? chalk.dim(' (default)') : '';
   return `${name}${def}`;
 }
 
 /** Plain-text wallet label (no colors) for transaction confirmation rows. */
 function walletText(w: PerpSubAccount): string {
-  return `${w.name ?? 'Unnamed'}${w.isDefault ? ' (default)' : ''}`;
+  return `${sanitizeTerminal(w.name ?? 'Unnamed')}${w.isDefault ? ' (default)' : ''}`;
 }
 
 /** Help text for `-y` on commands whose transaction confirmation cannot be skipped. */
@@ -308,8 +308,8 @@ function getAllStrategiesForWallet(states: AutopilotState[], walletId: string, i
 }
 
 function strategyDisplayName(s: AutopilotState): string {
-  if (s.name) return s.name;
-  if (s.strategyId) return s.strategyId.length > 12 ? s.strategyId.slice(0, 12) + '…' : s.strategyId;
+  if (s.name) return sanitizeTerminal(s.name);
+  if (s.strategyId) return sanitizeTerminal(s.strategyId.length > 12 ? s.strategyId.slice(0, 12) + '…' : s.strategyId);
   return 'Unnamed';
 }
 
@@ -1011,7 +1011,7 @@ const closeCmd = new Command('close')
       if (failed.length > 0) {
         warn(`Failed to close ${failed.length} position(s):`);
         failed.forEach((r) => {
-          console.log(`  ✗ ${r.symbol} ${r.side.toUpperCase()}: ${r.error}`);
+          console.log(`  ✗ ${sanitizeTerminal(r.symbol)} ${r.side.toUpperCase()}: ${sanitizeTerminal(r.error)}`);
         });
       }
     };
@@ -1969,7 +1969,7 @@ const walletsCmd = new Command('wallets')
       }
       const defLabel = w.isDefault ? chalk.cyan(' (default)') : '';
 
-      console.log(`  ${chalk.bold(w.name ?? 'Unnamed')}${defLabel}  ${apLabel}`);
+      console.log(`  ${chalk.bold(sanitizeTerminal(w.name ?? 'Unnamed'))}${defLabel}  ${apLabel}`);
       if (w.address) {
         console.log(`    Address   : ${chalk.yellow(w.address)}`);
       }

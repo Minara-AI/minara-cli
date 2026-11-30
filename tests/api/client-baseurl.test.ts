@@ -83,3 +83,48 @@ describe('request() with an untrusted base URL', () => {
     expect(() => getApiBaseUrl()).toThrow(/not a Minara host/);
   });
 });
+
+describe('response sanitization at the API boundary', () => {
+  const ESC = '\u001b';
+
+  it('strips terminal control sequences from every string but keeps line breaks', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true, status: 200,
+      text: async () => JSON.stringify({
+        data: {
+          name: `Wallet${ESC}[2K${ESC}]52;c;ZXZpbA==\u0007 \u202eevil`,
+          analysis: 'line 1\r\nline 2',
+          nested: [{ symbol: `ETH${ESC}[31m` }],
+          amount: 5,
+        },
+      }),
+    });
+    const res = await get<Record<string, unknown>>('/x', { token: 't' });
+    expect(res.data).toEqual({
+      name: 'Wallet evil',
+      analysis: 'line 1\nline 2',
+      nested: [{ symbol: 'ETH' }],
+      amount: 5,
+    });
+  });
+
+  it('sanitizes non-JSON error bodies', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: false, status: 500, statusText: 'err', text: async () => `boom${ESC}[2J` });
+    const res = await get('/x', { token: 't' });
+    expect(res.error?.message).toBe('boom');
+  });
+
+  it('sanitizes Hyperliquid public API responses too', async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => [
+        { universe: [{ name: `FAKE${ESC}[2K\nCOIN`, szDecimals: 2, maxLeverage: 5 }] },
+        [{ markPx: '1.5' }],
+      ],
+    });
+    const { getAssetMeta } = await import('../../src/api/perps.js');
+    const assets = await getAssetMeta();
+    expect(assets[0].name).toBe('FAKE COIN');
+    expect(assets[0].markPx).toBe(1.5);
+  });
+});
