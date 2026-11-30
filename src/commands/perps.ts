@@ -549,8 +549,8 @@ interface OrderOpts {
   reduceOnly?: boolean;
   grouping?: string;
   wallet?: string;
-  /** trigger type: tp (take profit) or sl (stop loss), for market orders only */
-  tpsl?: 'tp' | 'sl';
+  /** @deprecated market orders are IOC now; the flag is rejected if passed */
+  tpsl?: string;
 }
 
 const orderCmd = new Command('order')
@@ -564,9 +564,20 @@ const orderCmd = new Command('order')
   .option('-z, --size <size>', 'Position size in contracts')
   .option('-r, --reduce-only', 'Reduce-only order')
   .option('-g, --grouping <grouping>', 'TP/SL grouping: na, normalTpsl, positionTpsl', 'na')
-  .option('--tpsl <type>', 'Trigger type for market orders: tp (take profit) or sl (stop loss)', 'tp')
+  .option('--tpsl <type>', 'Deprecated: market orders now execute immediately (IOC); passing this flag is an error')
   .action(wrapAction(async (opts: OrderOpts) => {
     const creds = requireAuth();
+
+    // Market orders used to be sent as TP/SL trigger orders, which only fire
+    // when the trigger price is crossed. They are now IOC limit orders that
+    // execute immediately, so --tpsl no longer means anything. Refuse it
+    // rather than silently turning an intended stop-loss into a market fill.
+    if (opts.tpsl !== undefined) {
+      throw new Error(
+        '--tpsl is no longer supported: market orders now execute immediately as IOC limit orders. '
+        + 'Remove the flag, or place a limit order (-T limit -p <price>) instead.',
+      );
+    }
 
     for (const [flag, value] of [['--price', opts.price], ['--size', opts.size]] as const) {
       if (value !== undefined && !(Number(value) > 0)) {
@@ -774,9 +785,11 @@ const orderCmd = new Command('order')
       p: limitPx,
       s: sz,
       r: reduceOnly,
+      // Market = IOC limit at the slippage-bounded price (Hyperliquid has no
+      // native market order type). A TP/SL trigger would not fill immediately.
       t: orderType === 'limit'
         ? { limit: { tif: 'Gtc' } }
-        : { trigger: { triggerPx: String(marketPx ?? limitPx), tpsl: opts.tpsl ?? 'tp', isMarket: true } },
+        : { limit: { tif: 'Ioc' } },
     };
 
     const priceLabel = orderType === 'market' ? `Market (~$${marketPx ?? limitPx})` : `$${limitPx}`;
@@ -788,7 +801,7 @@ const orderCmd = new Command('order')
     console.log(`  Asset        : ${chalk.bold(order.a)}`);
     console.log(`  Side         : ${formatOrderSide(order.b ? 'buy' : 'sell')}`);
     console.log(`  Leverage     : ${chalk.cyan(levLabel)}`);
-    console.log(`  Type         : ${orderType === 'market' ? `Market (${opts.tpsl === 'sl' ? 'Stop Loss' : 'Take Profit'})` : 'Limit (GTC)'}`);
+    console.log(`  Type         : ${orderType === 'market' ? 'Market (IOC)' : 'Limit (GTC)'}`);
     console.log(`  Price        : ${chalk.yellow(priceLabel)}`);
     console.log(`  Size         : ${chalk.bold(order.s)}`);
     console.log(`  Reduce Only  : ${order.r ? chalk.yellow('Yes') : 'No'}`);
@@ -905,7 +918,9 @@ const closeCmd = new Command('close')
     const assets = await perpsApi.getAssetMeta();
     spin.stop();
 
-    const positions = Array.isArray(d.positions) ? d.positions as Record<string, unknown>[] : [];
+    // Sub-account summaries come back in Hyperliquid's raw shape
+    // (marginSummary + assetPositions); normalise like every other command.
+    const positions = normalizeWalletSummary(d).positions;
 
     if (positions.length === 0) {
       info(`No open positions on ${getSubAccountLabel(wallet)}.`);
@@ -964,7 +979,7 @@ const closeCmd = new Command('close')
           p: limitPx,
           s: sz,
           r: true,
-          t: { trigger: { triggerPx: String(marketPx), tpsl: 'tp', isMarket: true } },
+          t: { limit: { tif: 'Ioc' } },
         };
 
         try {
@@ -1075,7 +1090,7 @@ const closeCmd = new Command('close')
       p: limitPx,
       s: sz,
       r: true,
-      t: { trigger: { triggerPx: String(marketPx), tpsl: 'tp', isMarket: true } },
+      t: { limit: { tif: 'Ioc' } },
     };
 
     const sideLabel = isLong ? 'LONG' : 'SHORT';
@@ -2098,9 +2113,18 @@ const sweepCmd = new Command('sweep')
       return;
     }
 
-    const equity = Number(wallet.equityValue ?? 0);
-    if (equity <= 0) {
-      info('This wallet has no funds to sweep.');
+    // Use the live summary fetched above (not the cached list value)
+    const selIdx = nonDefault.findIndex((w) => getSubAccountId(w) === walletId);
+    const selRes = summaries[selIdx];
+    const live = normalizeWalletSummary(
+      selRes?.success && selRes.data ? selRes.data as Record<string, unknown> : wallet as Record<string, unknown>,
+    );
+    if (!(live.available > 0)) {
+      if (live.equity > 0) {
+        info(`This wallet has ${fmt(live.equity)} equity but nothing withdrawable (funds are used as margin). Close positions first.`);
+      } else {
+        info('This wallet has no funds to sweep.');
+      }
       return;
     }
 
@@ -2108,11 +2132,14 @@ const sweepCmd = new Command('sweep')
     console.log(chalk.bold('Sweep Funds:'));
     console.log(`  From   : ${getSubAccountLabel(wallet)}`);
     console.log(`  To     : Default wallet`);
-    console.log(`  Amount : ${fmt(equity)} (all available)`);
+    console.log(`  Amount : ${fmt(live.available)} (all withdrawable)`);
     console.log('');
 
     if (!opts.yes) {
-      await requireTransactionConfirmation(`Sweep funds from "${wallet.name}" to default wallet`);
+      await requireTransactionConfirmation(`Sweep funds from "${wallet.name}" to default wallet`, undefined, {
+        amount: `${fmt(live.available)} USDC`,
+        extra: [['From', walletText(wallet)], ['To', 'Default wallet']],
+      });
     }
     await requireTouchId();
 
@@ -2358,7 +2385,7 @@ const askCmd = new Command('ask')
       p: slippagePx.toPrecision(5),
       s: String(size),
       r: false,
-      t: { trigger: { triggerPx: String(markPx), tpsl: 'tp', isMarket: true } },
+      t: { limit: { tif: 'Ioc' } },
     };
 
     await requireTransactionConfirmation(
