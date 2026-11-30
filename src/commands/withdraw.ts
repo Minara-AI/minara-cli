@@ -3,7 +3,7 @@ import { input } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { transfer, getAssets } from '../api/crosschain.js';
 import { requireAuth } from '../config.js';
-import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress } from '../utils.js';
+import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain, sanitizeTerminal } from '../utils.js';
 import type { Chain } from '../types.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult } from '../formatters.js';
@@ -25,11 +25,12 @@ export const withdrawCommand = new Command('withdraw')
         throw new Error('Amount must be a positive number');
       }
     }
+    const chainOpt: Chain | undefined = opts.chain ? parseChainOption(opts.chain) : undefined;
     if (opts.to) {
-      if (!opts.chain) {
+      if (!chainOpt) {
         throw new Error('--chain is required when --to is provided');
       }
-      const addrValidation = validateAddress(opts.to, opts.chain);
+      const addrValidation = validateAddress(opts.to, chainOpt);
       if (addrValidation !== true) {
         throw new Error(addrValidation);
       }
@@ -47,9 +48,9 @@ export const withdrawCommand = new Command('withdraw')
           console.log('');
           console.log(chalk.dim('Your current assets:'));
           for (const asset of assets.slice(0, 15)) {
-            const sym = asset.symbol ?? asset.tokenSymbol ?? '';
-            const bal = asset.balance ?? asset.amount ?? '';
-            const ch = asset.chain ?? asset.chainName ?? '';
+            const sym = sanitizeTerminal(asset.symbol ?? asset.tokenSymbol ?? '');
+            const bal = sanitizeTerminal(asset.balance ?? asset.amount ?? '');
+            const ch = sanitizeTerminal(asset.chain ?? asset.chainName ?? '');
             if (sym || bal) {
               console.log(chalk.dim(`  ${sym}  ${bal}  (${ch})`));
             }
@@ -63,7 +64,7 @@ export const withdrawCommand = new Command('withdraw')
     }
 
     // ── 2. Chain ─────────────────────────────────────────────────────────
-    const chain = opts.chain as Chain ?? await selectChain('Withdraw on which blockchain?');
+    const chain: Chain = chainOpt ?? await selectChain('Withdraw on which blockchain?');
 
     // ── 3. Token ─────────────────────────────────────────────────────────
     const tokenInput: string = opts.token ?? await input({
@@ -71,6 +72,7 @@ export const withdrawCommand = new Command('withdraw')
       validate: (v) => (v.length > 0 ? true : 'Token is required'),
     });
     const tokenInfo = await lookupToken(tokenInput);
+    assertTokenOnChain(tokenInfo, chain);
 
     // ── 4. Amount ────────────────────────────────────────────────────────
     const amount: string = opts.amount ?? await input({
@@ -82,10 +84,10 @@ export const withdrawCommand = new Command('withdraw')
     });
 
     // ── 5. Destination ───────────────────────────────────────────────────
-    const recipient: string = opts.to ?? await input({
+    const recipient: string = (opts.to ?? await input({
       message: 'Destination address (your external wallet):',
       validate: (v) => validateAddress(v, chain),
-    });
+    })).trim();
 
     // ── 6. Confirm & Touch ID ──────────────────────────────────────────
     if (!opts.yes) {

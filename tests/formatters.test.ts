@@ -406,3 +406,23 @@ describe('Column definitions', () => {
     expect(keys).toContain('close_time');
   });
 });
+
+describe('terminal sanitization in formatters', () => {
+  const ESC = '\u001b';
+
+  it('printKV strips control sequences from API values and keys', () => {
+    const logs: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+    printKV({ [`na${ESC}[2Kme`]: `ok${ESC}]52;c;ZXZpbA==\u0007${ESC}[1Avalue` });
+    spy.mockRestore();
+    const out = logs.join('\n');
+    expect(out).not.toContain(`${ESC}]`);
+    expect(out).not.toContain(`${ESC}[1A`);
+    expect(out).not.toContain(`${ESC}[2K`);
+    expect(out.replace(/\u001b\[[0-9;]*m/g, '')).toContain('Name : okvalue');
+  });
+
+  it('formatValue strips control sequences from plain strings', () => {
+    expect(formatValue(`safe${ESC}[2Jtext\u202E`)).toBe('safetext');
+  });
+});

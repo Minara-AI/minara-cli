@@ -3,7 +3,7 @@ import { input } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { transfer } from '../api/crosschain.js';
 import { requireAuth } from '../config.js';
-import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress } from '../utils.js';
+import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain } from '../utils.js';
 import type { Chain } from '../types.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult } from '../formatters.js';
@@ -26,18 +26,19 @@ export const transferCommand = new Command('transfer')
         throw new Error('Amount must be a positive number');
       }
     }
+    const chainOpt: Chain | undefined = opts.chain ? parseChainOption(opts.chain) : undefined;
     if (opts.to) {
-      if (!opts.chain) {
+      if (!chainOpt) {
         throw new Error('--chain is required when --to is provided');
       }
-      const addrValidation = validateAddress(opts.to, opts.chain);
+      const addrValidation = validateAddress(opts.to, chainOpt);
       if (addrValidation !== true) {
         throw new Error(addrValidation);
       }
     }
 
     // ── 1. Chain ─────────────────────────────────────────────────────────
-    const chain = opts.chain as Chain ?? await selectChain();
+    const chain: Chain = chainOpt ?? await selectChain();
 
     // ── 2. Token ─────────────────────────────────────────────────────────
     const tokenInput: string = opts.token ?? await input({
@@ -45,6 +46,7 @@ export const transferCommand = new Command('transfer')
       validate: (v) => (v.length > 0 ? true : 'Token is required'),
     });
     const tokenInfo = await lookupToken(tokenInput);
+    assertTokenOnChain(tokenInfo, chain);
 
     // ── 3. Amount ────────────────────────────────────────────────────────
     const amount: string = opts.amount ?? await input({
@@ -56,10 +58,10 @@ export const transferCommand = new Command('transfer')
     });
 
     // ── 4. Recipient ─────────────────────────────────────────────────────
-    const recipient: string = opts.to ?? await input({
+    const recipient: string = (opts.to ?? await input({
       message: 'Recipient address:',
       validate: (v) => validateAddress(v, chain),
-    });
+    })).trim();
 
     // ── 5. Confirm & Touch ID ──────────────────────────────────────────
     if (!opts.yes) {

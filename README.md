@@ -164,6 +164,7 @@ minara perps close                 # Close a position: pick from list → market
 minara perps close --all           # Close all positions at once
 minara perps cancel                # Cancel an order: pick from open orders list
 minara perps leverage              # Interactive: shows max leverage per asset
+minara perps leverage -s ETH -l 5 --margin isolated  # Non-interactive (asks for confirmation)
 minara perps trades                # Recent fills from Hyperliquid (default 7 days)
 minara perps trades -d 30          # Last 30 days of trade history
 minara perps deposit -a 100        # Deposit 100 USDC to perps
@@ -313,7 +314,7 @@ Available settings:
 
 | Setting                  | Default | Description                                          |
 | ------------------------ | ------- | ---------------------------------------------------- |
-| Base URL                 | —       | API endpoint                                         |
+| Base URL                 | `https://api.minara.ai` | API endpoint — must be `https://*.minara.ai` (or localhost for development) |
 | Touch ID                 | Off     | Biometric verification for fund operations (macOS)   |
 | Transaction Confirmation | **On**  | Mandatory second confirmation before fund operations |
 
@@ -322,11 +323,12 @@ Available settings:
 All fund-related operations go through a multi-layer safety flow:
 
 ```
-1. First confirmation      (skippable with -y flag)
-2. Transaction confirmation (mandatory — configurable in minara config)
-3. Touch ID verification   (optional — macOS only)
-4. Execute
+1. Transaction confirmation (on by default — configurable in minara config)
+2. Touch ID verification   (optional — macOS only)
+3. Execute
 ```
+
+Covered operations include swaps, transfers / withdrawals, perps deposit / withdraw / order / close / sweep / transfer, leverage changes, and autopilot changes (turning a strategy ON, updating its symbols or config, creating a strategy).
 
 The **transaction confirmation** shows chain, token, address, side, amount, and operation details before asking for final approval:
 
@@ -341,7 +343,9 @@ The **transaction confirmation** shows chain, token, address, side, amount, and 
 ? Are you sure you want to proceed? (y/N)
 ```
 
-This step is independent of the `-y` flag and Touch ID — it serves as an extra safety net. Disable it via `minara config` if not needed.
+For `swap`, the expected output, fees, slippage and price impact are fetched and shown before this prompt.
+
+**About `-y` / `--yes`:** on `swap`, `transfer`, `withdraw`, `deposit` (Spot → Perps), `limit-order create`, `perps order`, `perps close`, `perps sweep`, `perps transfer` and `perps leverage`, `-y` skips the transaction confirmation for scripting. `perps deposit`, `perps withdraw`, the `perps ask` quick order and autopilot changes always show it. Touch ID, when enabled, is never skipped. If you disable transaction confirmation via `minara config`, every skipped prompt prints a warning.
 
 ### Touch ID (macOS)
 
@@ -351,9 +355,9 @@ Minara CLI supports macOS Touch ID to protect all fund-related operations. When 
 minara config                     # Select "Touch ID" to enable / disable
 ```
 
-**Protected operations:** `withdraw`, `send` / `transfer`, `swap`, `receive` / `deposit` (Spot→Perps transfer), `perps deposit`, `perps withdraw`, `perps order`, `perps close`, `limit-order create`
+**Protected operations:** `withdraw`, `send` / `transfer`, `swap`, `receive` / `deposit` (Spot→Perps transfer), `perps deposit`, `perps withdraw`, `perps order`, `perps close`, `perps sweep`, `perps transfer`, `perps leverage`, `perps autopilot` (enable / update / create), `limit-order create`
 
-> **Note:** Touch ID requires macOS with Touch ID hardware. The `--yes` flag skips the initial confirmation prompt but does **not** bypass transaction confirmation or Touch ID.
+> **Note:** Touch ID requires macOS with Touch ID hardware. The `--yes` flag does **not** bypass Touch ID. If Touch ID is enabled in your config but the current machine cannot use it (e.g. Linux), fund operations are cancelled instead of silently skipping the check.
 
 ## Supported Chains
 
@@ -381,7 +385,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 251 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 337 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests
@@ -394,8 +398,11 @@ npm run test:coverage   # With v8 coverage report
 - **Transaction Confirmation** — Mandatory second confirmation before all fund operations, showing full token details and contract addresses (default: enabled, configurable)
 - **Touch ID** — Optional biometric protection for all fund operations (macOS only). A native Swift helper binary is compiled on first use and cached in `~/.minara/`
 - **Token Verification** — Token ticker, name, and full contract address are always displayed before any transaction to prevent wrong-token mistakes
-- Credentials are stored in `~/.minara/credentials.json` with `0600` file permissions
-- The `~/.minara/` directory is created with `0700` permissions
+- **Trusted API host only** — requests (including the session token and email login codes) are only sent to `https://*.minara.ai` or localhost; any other configured base URL is refused
+- **Safe terminal output** — token names / symbols, API messages and chat output are stripped of terminal control sequences before display, so third-party metadata cannot rewrite or spoof confirmation screens
+- **Re-login safety** — after an expired session, the original request is only retried if you sign back in to the same account
+- Credentials are stored in `~/.minara/credentials.json` with `0600` file permissions (re-applied on every write)
+- The `~/.minara/` directory is kept at `0700` permissions
 - Tokens are never logged or printed to the console
 - OAuth login uses a temporary local server that shuts down after the callback
 - Non-TTY environments (CI/pipes) skip interactive prompts and return errors directly

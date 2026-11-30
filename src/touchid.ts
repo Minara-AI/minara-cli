@@ -152,15 +152,17 @@ export function verifyTouchId(reason?: string): void {
  * verification. Exits the process on failure.
  *
  * Call this before any sensitive financial operation.
- * On non-macOS platforms a warning is shown and execution continues.
+ * Fails closed: if Touch ID is enabled but cannot run on this platform, the
+ * operation is cancelled rather than silently skipping the check.
  */
 export async function requireTouchId(): Promise<void> {
   const config = loadConfig();
   if (!config.touchId) return;              // Touch ID not enabled — no-op
 
   if (platform() !== 'darwin') {
-    console.log(chalk.yellow('⚠'), 'Touch ID is only available on macOS. Skipping biometric check.');
-    return;
+    console.error(chalk.red('✖'), 'Touch ID is enabled in your config but is only available on macOS. Operation cancelled.');
+    console.error(chalk.dim('  Run `minara config` to disable Touch ID protection on this machine.'));
+    process.exit(1);
   }
 
   console.log('');

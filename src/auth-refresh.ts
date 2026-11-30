@@ -16,7 +16,13 @@ import { sendEmailCode, verifyEmailCode } from './api/auth.js';
 /**
  * Attempt to re-authenticate interactively.
  *
- * @returns The new access token on success, or `null` on failure / user decline.
+ * The caller replays the original request with the returned token, so the new
+ * session must belong to the same account as the expired one. If the user
+ * signs in as a different account the new credentials are saved but `null`
+ * is returned, and the pending request is not replayed.
+ *
+ * @returns The new access token on success, or `null` on failure / user decline /
+ *          account change.
  */
 export async function attemptReAuth(): Promise<string | null> {
   try {
@@ -92,13 +98,28 @@ export async function attemptReAuth(): Promise<string | null> {
       return null;
     }
 
+    const newEmail = user.email ?? email;
+
     // ── Save new credentials ────────────────────────────────────────────
     saveCredentials({
       accessToken: newToken,
       userId: user.id,
-      email: user.email ?? email,
+      email: newEmail,
       displayName: user.displayName,
     });
+
+    // ── Only replay the original request for the same account ───────────
+    const userChanged = creds?.userId !== undefined && user.id !== undefined && creds.userId !== user.id;
+    const emailChanged = !!creds?.email && !!newEmail && creds.email.toLowerCase() !== newEmail.toLowerCase();
+    if (userChanged || emailChanged) {
+      console.log(
+        chalk.yellow('⚠'),
+        chalk.yellow(`Signed in as a different account (${newEmail}). The pending request was NOT retried.`),
+      );
+      console.log(chalk.dim('Run the command again if you want to perform it with this account.'));
+      console.log('');
+      return null;
+    }
 
     console.log(chalk.green('✔'), 'Re-login successful! Retrying your request…');
     console.log('');

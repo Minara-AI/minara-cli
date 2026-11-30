@@ -7,6 +7,7 @@
 import chalk from 'chalk';
 import Table from 'cli-table3';
 import type { CrossChainSwapsSimulateResultDto, CrossChainSwapsSimulateErrorDto } from './types.js';
+import { sanitizeTerminal, sanitizeDeep } from './utils.js';
 
 // ─── Wei / BigInt formatting ──────────────────────────────────────────────
 
@@ -74,6 +75,8 @@ export function formatLabel(key: string): string {
 
 /** Smart-format a single value for terminal display. */
 export function formatValue(value: unknown, key?: string): string {
+  // API / on-chain strings are untrusted: strip terminal control sequences
+  if (typeof value === 'string') value = sanitizeTerminal(value);
   if (value === null || value === undefined || value === '') return chalk.dim('—');
 
   if (typeof value === 'boolean') return value ? chalk.green('Yes') : chalk.dim('No');
@@ -129,7 +132,7 @@ export function formatValue(value: unknown, key?: string): string {
   if (Array.isArray(value)) {
     if (value.length === 0) return chalk.dim('—');
     if (value.every((v) => typeof v === 'string' || typeof v === 'number')) {
-      return value.join(', ');
+      return sanitizeTerminal(value.join(', '));
     }
     return chalk.dim(`[${value.length} items]`);
   }
@@ -140,12 +143,12 @@ export function formatValue(value: unknown, key?: string): string {
       ([, v]) => v !== null && v !== undefined,
     );
     if (entries.length <= 3) {
-      return entries.map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join('  ');
+      return sanitizeTerminal(entries.map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`).join('  '));
     }
-    return chalk.dim(JSON.stringify(value));
+    return chalk.dim(sanitizeTerminal(JSON.stringify(value)));
   }
 
-  return String(value);
+  return sanitizeTerminal(value);
 }
 
 // ─── printKV ─────────────────────────────────────────────────────────────
@@ -160,6 +163,7 @@ export function formatValue(value: unknown, key?: string): string {
  */
 export function printKV(data: Record<string, unknown> | object, indent = 2): void {
   if (_rawJson) { console.log(JSON.stringify(data, null, 2)); return; }
+  data = sanitizeDeep(data);
 
   const entries = Object.entries(data as Record<string, unknown>).filter(
     ([k, v]) => v !== undefined && v !== null && v !== '' && !HIDDEN_KEYS.test(k),
@@ -241,6 +245,7 @@ export function printTable(
   columns?: ColumnDef[],
 ): void {
   if (_rawJson) { console.log(JSON.stringify(data, null, 2)); return; }
+  data = sanitizeDeep(data);
 
   if (!data || (Array.isArray(data) && data.length === 0)) {
     console.log(chalk.dim('  No data.'));
@@ -297,7 +302,7 @@ export function printTxResult(data: unknown): void {
   if (_rawJson) { console.log(JSON.stringify(data, null, 2)); return; }
 
   if (typeof data !== 'object') {
-    console.log(chalk.dim(`  ${data}`));
+    console.log(chalk.dim(`  ${sanitizeTerminal(data)}`));
     return;
   }
 
@@ -465,6 +470,7 @@ export const STOCK_COLUMNS: ColumnDef[] = [
  */
 export function printFearGreed(data: Record<string, unknown>): void {
   if (_rawJson) { console.log(JSON.stringify(data, null, 2)); return; }
+  data = sanitizeDeep(data);
 
   const entries = Object.entries(data).filter(
     ([k, v]) => v !== undefined && v !== null && v !== '' && !HIDDEN_KEYS.test(k) && !FEAR_GREED_HIDDEN.has(k),
@@ -486,6 +492,7 @@ export function printFearGreed(data: Record<string, unknown>): void {
  */
 export function printCryptoMetrics(data: Record<string, unknown>): void {
   if (_rawJson) { console.log(JSON.stringify(data, null, 2)); return; }
+  data = sanitizeDeep(data);
 
   const quote = data.currentQuote as Record<string, unknown> | undefined;
   const change24h = data.priceChange24h as number | undefined;
@@ -541,6 +548,9 @@ export function printSwapSimulation(
     console.log(JSON.stringify(result, null, 2));
     return;
   }
+
+  // Token symbol / name come from third-party metadata
+  result = sanitizeDeep(result);
 
   // Handle error case
   if (isSimulateError(result)) {

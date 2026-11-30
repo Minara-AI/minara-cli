@@ -114,6 +114,54 @@ describe('attemptReAuth', () => {
     });
   });
 
+  // ── Account changed during re-login → do not replay ──────────────────
+
+  it('should return null (no retry) when re-login yields a different user id', async () => {
+    mockConfirm.mockResolvedValueOnce(true);
+    mockLoadCredentials.mockReturnValue({ accessToken: 'old', userId: 'u-original', email: 'me@test.com' });
+    mockSendEmailCode.mockResolvedValue({ success: true });
+    mockInput.mockResolvedValueOnce('123456');
+    mockVerifyEmailCode.mockResolvedValue({
+      success: true,
+      data: { id: 'u-other', access_token: 'other-token', email: 'me@test.com' },
+    });
+
+    const { attemptReAuth } = await import('../src/auth-refresh.js');
+    const result = await attemptReAuth();
+
+    expect(result).toBeNull();
+    // New session is still saved — the user did authenticate
+    expect(mockSaveCredentials).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'other-token', userId: 'u-other' }));
+  });
+
+  it('should return null (no retry) when re-login yields a different email', async () => {
+    mockConfirm.mockResolvedValueOnce(true);
+    mockLoadCredentials.mockReturnValue({ accessToken: 'old', email: 'me@test.com' });
+    mockSendEmailCode.mockResolvedValue({ success: true });
+    mockInput.mockResolvedValueOnce('123456');
+    mockVerifyEmailCode.mockResolvedValue({
+      success: true,
+      data: { id: 'u9', access_token: 'other-token', email: 'someone-else@test.com' },
+    });
+
+    const { attemptReAuth } = await import('../src/auth-refresh.js');
+    expect(await attemptReAuth()).toBeNull();
+  });
+
+  it('should treat email case differences as the same account', async () => {
+    mockConfirm.mockResolvedValueOnce(true);
+    mockLoadCredentials.mockReturnValue({ accessToken: 'old', userId: 'u1', email: 'Me@Test.com' });
+    mockSendEmailCode.mockResolvedValue({ success: true });
+    mockInput.mockResolvedValueOnce('123456');
+    mockVerifyEmailCode.mockResolvedValue({
+      success: true,
+      data: { id: 'u1', access_token: 'fresh', email: 'me@test.com' },
+    });
+
+    const { attemptReAuth } = await import('../src/auth-refresh.js');
+    expect(await attemptReAuth()).toBe('fresh');
+  });
+
   // ── sendEmailCode fails ───────────────────────────────────────────────
 
   it('should return null when sending email code fails', async () => {

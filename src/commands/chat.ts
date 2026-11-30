@@ -3,7 +3,7 @@ import { select } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { sendChatStream, listChats, getMemories } from '../api/chat.js';
 import { requireAuth } from '../config.js';
-import { error, info, spinner, unwrapApi, wrapAction } from '../utils.js';
+import { error, info, spinner, unwrapApi, wrapAction, sanitizeTerminal } from '../utils.js';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
@@ -91,7 +91,7 @@ async function chatAction(messageArg?: string, opts?: ChatOpts): Promise<void> {
         return;
       }
       for (const c of chats) {
-        console.log(`  ${chalk.bold((c.chatId).slice(0, 12))}…  ${c.name ?? '(untitled)'}  ${chalk.dim(c.updatedAt ?? '')}`);
+        console.log(`  ${chalk.bold(sanitizeTerminal(c.chatId).slice(0, 12))}…  ${sanitizeTerminal(c.name ?? '(untitled)')}  ${chalk.dim(sanitizeTerminal(c.updatedAt ?? ''))}`);
       }
       return;
     }
@@ -105,7 +105,7 @@ async function chatAction(messageArg?: string, opts?: ChatOpts): Promise<void> {
       for (const m of memories) {
         const prefix = m.role === 'user' ? chalk.blue.bold('You   ') : chalk.green.bold('Minara');
         const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content);
-        console.log(`${prefix}: ${content}`);
+        console.log(`${prefix}: ${sanitizeTerminal(content, { multiline: true })}`);
       }
       return;
     }
@@ -127,7 +127,7 @@ async function chatAction(messageArg?: string, opts?: ChatOpts): Promise<void> {
       if (!response.ok) {
         const body = await response.text();
         console.log('');
-        error(`API error ${response.status}: ${body}`);
+        error(`API error ${response.status}: ${sanitizeTerminal(body)}`);
         return;
       }
 
@@ -141,7 +141,8 @@ async function chatAction(messageArg?: string, opts?: ChatOpts): Promise<void> {
       try {
         for await (const chunk of parseSSE(response)) {
           if (chunk) {
-            process.stdout.write(chunk);
+            // Model output is untrusted: keep line breaks, drop control sequences
+            process.stdout.write(sanitizeTerminal(chunk, { multiline: true }));
             hasContent = true;
           }
         }
@@ -255,9 +256,9 @@ async function chatAction(messageArg?: string, opts?: ChatOpts): Promise<void> {
         if (chats && chats.length > 0) {
           console.log('');
           for (const c of chats) {
-            const id = chalk.dim(c.chatId.slice(0, 8));
-            const name = c.name ?? chalk.dim('(untitled)');
-            const time = c.updatedAt ? chalk.dim(` ${c.updatedAt}`) : '';
+            const id = chalk.dim(sanitizeTerminal(c.chatId).slice(0, 8));
+            const name = c.name ? sanitizeTerminal(c.name) : chalk.dim('(untitled)');
+            const time = c.updatedAt ? chalk.dim(` ${sanitizeTerminal(c.updatedAt)}`) : '';
             console.log(`  ${id}  ${name}${time}`);
           }
           console.log('');

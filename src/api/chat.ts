@@ -1,12 +1,10 @@
-import { get, post, put, del } from './client.js';
-import { loadConfig } from '../config.js';
+import { get, post, put, del, getApiBaseUrl } from './client.js';
 import type { ChatRequestDTO, ChatInfo, ChatMemory } from '../types.js';
 
 /** Send chat message — returns SSE stream (raw Response) */
 export async function sendChatStream(token: string, dto: ChatRequestDTO): Promise<Response> {
-  const config = loadConfig();
-  const base = config.baseUrl.replace(/\/$/, '');
-  const url = `${base}/v1/chat`;
+  // Throws if the configured base URL is not a trusted Minara host
+  const url = `${getApiBaseUrl()}/v1/chat`;
   const res = await fetch(url, {
     method: 'POST',
     headers: {

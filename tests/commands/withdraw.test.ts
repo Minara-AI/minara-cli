@@ -112,6 +112,9 @@ describe('withdraw command', () => {
       .mockResolvedValueOnce('0xUSDC')
       .mockResolvedValueOnce('100')
       .mockResolvedValueOnce('0xRecipient');
+    mockLookupToken.mockResolvedValueOnce({
+      symbol: 'USDC', name: 'USD Coin', address: '0xUSDC', chain: 'ethereum',
+    });
     mockTxConfirm.mockRejectedValueOnce(new Error('cancelled'));
 
     const { withdrawCommand } = await import('../../src/commands/withdraw.js');

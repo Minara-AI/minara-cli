@@ -9,7 +9,7 @@
  * each import picks up the fresh tempDir from the mocked homedir().
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, writeFileSync, mkdirSync, statSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { rmSync } from 'node:fs';
@@ -187,6 +187,40 @@ describe('config module', () => {
       const cfg = loadConfig();
 
       expect(cfg.baseUrl).toBe('https://custom.api.com');
+    });
+  });
+
+  // ── File permissions ────────────────────────────────────────────────
+
+  describe.skipIf(process.platform === 'win32')('file permissions', () => {
+    const modeOf = (p: string) => statSync(p).mode & 0o777;
+
+    it('should tighten a pre-existing credentials file to 0600 and directory to 0700', async () => {
+      const dir = join(tempDir, '.minara');
+      mkdirSync(dir, { mode: 0o755 });
+      chmodSync(dir, 0o755);
+      const credsFile = join(dir, 'credentials.json');
+      writeFileSync(credsFile, '{}', { mode: 0o644 });
+      chmodSync(credsFile, 0o644);
+
+      const { saveCredentials } = await importConfig();
+      saveCredentials({ accessToken: 'tok' });
+
+      expect(modeOf(credsFile)).toBe(0o600);
+      expect(modeOf(dir)).toBe(0o700);
+    });
+
+    it('should tighten a pre-existing config file to 0600', async () => {
+      const dir = join(tempDir, '.minara');
+      mkdirSync(dir);
+      const configFile = join(dir, 'config.json');
+      writeFileSync(configFile, '{}', { mode: 0o664 });
+      chmodSync(configFile, 0o664);
+
+      const { saveConfig } = await importConfig();
+      saveConfig({ touchId: false });
+
+      expect(modeOf(configFile)).toBe(0o600);
     });
   });
 

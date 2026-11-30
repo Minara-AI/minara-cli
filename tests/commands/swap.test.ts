@@ -127,3 +127,84 @@ describe('swap command', () => {
     logSpy.mockRestore();
   });
 });
+
+describe('swap quote preview', () => {
+  async function fresh() {
+    vi.resetModules();
+    const utils = await import('../../src/utils.js');
+    const api = await import('../../src/api/crosschain.js');
+    const { swapCommand } = await import('../../src/commands/swap.js');
+    return {
+      swapCommand,
+      lookup: vi.mocked(utils.lookupToken),
+      txConfirm: vi.mocked(utils.requireTransactionConfirmation),
+      swapsApi: vi.mocked(api.swaps),
+      simulateApi: vi.mocked(api.swapsSimulate),
+    };
+  }
+
+  const SIM_RESULT = {
+    increased: [{ token: { symbol: 'BONK', name: 'Bonk', address: 'DezX', decimals: 5 }, amount: '1000000000', amountInUSD: null }],
+    decreased: [{ token: { symbol: 'USDC', name: 'USD Coin', address: 'EPjF', decimals: 6 }, amount: '100000000', amountInUSD: null }],
+    totalFeeInUsd: '0', gasFeeInUsd: '0', serviceFeeInUsd: '0', lpFeeInUsd: '0',
+    slippageBps: 50, priceImpact: '0.12',
+  };
+
+  it('shows expected output, fees and slippage before asking for confirmation', async () => {
+    const { swapCommand, lookup, txConfirm, swapsApi, simulateApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: true, data: [SIM_RESULT] as never });
+    swapsApi.mockResolvedValue({ success: true, data: [{ txId: 'tx' }] });
+    txConfirm.mockResolvedValue(undefined);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+
+    await swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100'], { from: 'user' });
+
+    const out = logs.join('\n');
+    expect(out).toContain('Tokens Received');
+    expect(out).toContain('Slippage');
+    expect(simulateApi.mock.invocationCallOrder[0]).toBeLessThan(txConfirm.mock.invocationCallOrder[0]);
+    expect(txConfirm.mock.invocationCallOrder[0]).toBeLessThan(swapsApi.mock.invocationCallOrder[0]);
+  });
+
+  it('warns but still lets the user decide when the quote is unavailable', async () => {
+    const { swapCommand, lookup, txConfirm, swapsApi, simulateApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: false, error: { code: 500, message: 'down' } });
+    swapsApi.mockResolvedValue({ success: true, data: [{ txId: 'tx' }] });
+    txConfirm.mockResolvedValue(undefined);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+
+    await swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100'], { from: 'user' });
+
+    expect(logs.join('\n')).toContain('Could not fetch a quote');
+    expect(txConfirm).toHaveBeenCalledOnce();
+  });
+
+  it('does not fetch a quote with -y (no prompt to inform)', async () => {
+    const { swapCommand, lookup, swapsApi, simulateApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    swapsApi.mockResolvedValue({ success: true, data: [{ txId: 'tx' }] });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '-y'], { from: 'user' });
+
+    expect(simulateApi).not.toHaveBeenCalled();
+    expect(swapsApi).toHaveBeenCalled();
+  });
+
+  it('rejects --chain that does not match the token', async () => {
+    const { swapCommand, lookup, swapsApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+
+    await expect(swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '-c', 'base', '-y'], { from: 'user' }))
+      .rejects.toThrow('exit');
+    expect(swapsApi).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+});

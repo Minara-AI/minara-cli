@@ -259,7 +259,7 @@ const subscribeCmd = new Command('subscribe')
     console.log(`  Payment : ${payMethod === 'stripe' ? 'Credit Card (Stripe)' : 'Crypto (USDC)'}`);
     console.log('');
 
-    const ok = await confirm({ message: 'Proceed to checkout?', default: true });
+    const ok = await confirm({ message: 'Proceed to checkout?', default: false });
     if (!ok) {
       console.log(chalk.dim('Cancelled.'));
       return;

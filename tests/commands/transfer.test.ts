@@ -134,3 +134,57 @@ describe('transfer / send command', () => {
     logSpy.mockRestore();
   });
 });
+
+describe('transfer chain validation', () => {
+  async function fresh() {
+    vi.resetModules();
+    const utils = await import('../../src/utils.js');
+    const api = await import('../../src/api/crosschain.js');
+    const { transferCommand } = await import('../../src/commands/transfer.js');
+    return { transferCommand, lookup: vi.mocked(utils.lookupToken), transferApi: vi.mocked(api.transfer) };
+  }
+
+  function trapExit() {
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    return vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+  }
+
+  it('rejects an unsupported --chain value instead of passing it through', async () => {
+    const { transferCommand, transferApi } = await fresh();
+    const exitSpy = trapExit();
+
+    await expect(transferCommand.parseAsync([
+      '-c', 'notachain', '-t', '$USDC', '-a', '1', '--to', '0x1234567890123456789012345678901234567890', '-y',
+    ], { from: 'user' })).rejects.toThrow('exit');
+
+    expect(transferApi).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('rejects a token that lives on a different chain than --chain', async () => {
+    const { transferCommand, lookup, transferApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'USDC', name: 'USD Coin', address: '0xUSDC', chain: 'base' });
+    const exitSpy = trapExit();
+
+    await expect(transferCommand.parseAsync([
+      '-c', 'ethereum', '-t', '$USDC', '-a', '1', '--to', '0x1234567890123456789012345678901234567890', '-y',
+    ], { from: 'user' })).rejects.toThrow('exit');
+
+    expect(transferApi).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('normalizes chain aliases (eth → ethereum)', async () => {
+    const { transferCommand, lookup, transferApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'USDC', name: 'USD Coin', address: '0xUSDC', chain: '1' });
+    transferApi.mockResolvedValue({ success: true, data: { txId: 'tx' } });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await transferCommand.parseAsync([
+      '-c', 'eth', '-t', '$USDC', '-a', '1', '--to', '0x1234567890123456789012345678901234567890', '-y',
+    ], { from: 'user' });
+
+    expect(transferApi).toHaveBeenCalledWith('test-token', expect.objectContaining({ chain: 'ethereum' }));
+  });
+});

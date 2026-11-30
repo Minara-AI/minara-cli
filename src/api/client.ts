@@ -11,9 +11,51 @@ interface RequestOptions {
   headers?: Record<string, string>;
 }
 
-function buildUrl(path: string, query?: Record<string, string | number | undefined>): string {
+// ── Base URL trust check ──────────────────────────────────────────────────
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * The CLI sends the session token, email login codes and fund-moving requests
+ * to `baseUrl`, so it must point at a Minara-operated host.
+ *
+ * Allowed: `https://minara.ai` and `https://*.minara.ai`, plus http/https on
+ * loopback for local development. Anything else is rejected.
+ */
+export function isTrustedBaseUrl(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  if (LOOPBACK_HOSTS.has(host)) return url.protocol === 'https:' || url.protocol === 'http:';
+  return url.protocol === 'https:' && (host === 'minara.ai' || host.endsWith('.minara.ai'));
+}
+
+export const UNTRUSTED_BASE_URL_MESSAGE =
+  'Refusing to contact the API: the base URL in ~/.minara/config.json is not a Minara host. ' +
+  'Only https://*.minara.ai (or localhost for development) is allowed. ' +
+  'Run `minara config` → "Set base URL" to reset it.';
+
+/**
+ * Return the configured API base URL (without trailing slash).
+ * Throws if it is not a trusted Minara host, so no request — authenticated or
+ * not (e.g. email login codes) — is ever sent elsewhere.
+ */
+export function getApiBaseUrl(): string {
   const config = loadConfig();
-  const base = config.baseUrl.replace(/\/$/, '');
+  if (!isTrustedBaseUrl(config.baseUrl)) {
+    throw new Error(UNTRUSTED_BASE_URL_MESSAGE);
+  }
+  return config.baseUrl.replace(/\/$/, '');
+}
+
+function buildUrl(path: string, query?: Record<string, string | number | undefined>): string {
+  const base = getApiBaseUrl();
   const url = new URL(`${base}${path}`);
   if (query) {
     for (const [k, v] of Object.entries(query)) {
@@ -37,7 +79,13 @@ async function requestImpl<T>(
 ): Promise<ApiResponse<T>> {
   const { method = 'GET', body, query, token, headers: extraHeaders } = opts;
 
-  const url = buildUrl(path, query);
+  let url: string;
+  try {
+    url = buildUrl(path, query);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { success: false, error: { code: 0, message } };
+  }
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     'Accept': 'application/json',

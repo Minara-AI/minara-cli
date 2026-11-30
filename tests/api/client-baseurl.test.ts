@@ -1,0 +1,85 @@
+/**
+ * Tests that the API client only talks to trusted Minara hosts, so the
+ * session token and email login codes can't be redirected via config.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+
+const configState = { baseUrl: 'https://api.minara.ai' };
+vi.mock('../../src/config.js', () => ({
+  loadConfig: () => ({ ...configState }),
+}));
+
+import { isTrustedBaseUrl, get, post, getApiBaseUrl } from '../../src/api/client.js';
+
+const fetchMock = vi.fn();
+
+beforeEach(() => {
+  configState.baseUrl = 'https://api.minara.ai';
+  fetchMock.mockReset();
+  fetchMock.mockResolvedValue({
+    ok: true, status: 200, text: async () => JSON.stringify({ data: { ok: true } }),
+  });
+  vi.stubGlobal('fetch', fetchMock);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('isTrustedBaseUrl', () => {
+  it.each([
+    'https://api.minara.ai',
+    'https://api.minara.ai/',
+    'https://minara.ai',
+    'https://staging-api.minara.ai',
+    'http://localhost:3000',
+    'https://127.0.0.1:8443',
+    'http://[::1]:8080',
+  ])('allows %s', (url) => {
+    expect(isTrustedBaseUrl(url)).toBe(true);
+  });
+
+  it.each([
+    'http://api.minara.ai',            // plain http to a remote host
+    'https://evil.example',
+    'https://api.minara.ai.evil.example',
+    'https://evilminara.ai',
+    'https://user:pass@api.minara.ai', // embedded credentials
+    'ftp://api.minara.ai',
+    'not a url',
+    '',
+    undefined,
+    42,
+  ])('rejects %s', (url) => {
+    expect(isTrustedBaseUrl(url)).toBe(false);
+  });
+});
+
+describe('request() with an untrusted base URL', () => {
+  it('sends authenticated requests to the trusted host', async () => {
+    const res = await get('/me', { token: 'secret-token' });
+    expect(res.success).toBe(true);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(String(fetchMock.mock.calls[0][0])).toBe('https://api.minara.ai/me');
+  });
+
+  it('never sends the bearer token to a non-Minara host', async () => {
+    configState.baseUrl = 'https://attacker.example';
+    const res = await get('/me', { token: 'secret-token' });
+    expect(res.success).toBe(false);
+    expect(res.error?.message).toMatch(/not a Minara host/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('never sends unauthenticated requests (e.g. email login codes) either', async () => {
+    configState.baseUrl = 'https://attacker.example';
+    const res = await post('/auth/email/verify', { body: { email: 'a@b.c', code: '123456' } });
+    expect(res.success).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('getApiBaseUrl throws for untrusted hosts (used by the chat stream)', () => {
+    configState.baseUrl = 'https://attacker.example';
+    expect(() => getApiBaseUrl()).toThrow(/not a Minara host/);
+  });
+});
