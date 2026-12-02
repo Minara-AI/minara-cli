@@ -7,7 +7,7 @@ import { existsSync, writeFileSync, unlinkSync, chmodSync, readFileSync } from '
 import { join } from 'node:path';
 import { platform } from 'node:os';
 import chalk from 'chalk';
-import { loadConfig, getMinaraDir } from './config.js';
+import { loadConfig, getMinaraDir, configLoadErrorMessage } from './config.js';
 
 // Bump this when SWIFT_SOURCE changes to force recompilation
 const TOUCHID_BINARY_VERSION = '1';
@@ -157,6 +157,11 @@ export function verifyTouchId(reason?: string): void {
  */
 export async function requireTouchId(): Promise<void> {
   const config = loadConfig();
+  if (config.loadError) {
+    // Touch ID may be enabled in the damaged file: fail closed
+    console.error(chalk.red('✖'), configLoadErrorMessage(config.loadError));
+    process.exit(1);
+  }
   if (!config.touchId) return;              // Touch ID not enabled — no-op
 
   if (platform() !== 'darwin') {

@@ -7,6 +7,10 @@ import { success, info, warn, spinner, assertApiOk, formatOrderSide, wrapAction,
 import { requireTouchId } from '../touchid.js';
 import { printTxResult, printTable, printKV, POSITION_COLUMNS, FILL_COLUMNS } from '../formatters.js';
 import type { PerpsOrder, PerpSubAccount } from '../types.js';
+import {
+  HL_MIN_ORDER_USD, canonicalDecimal, extractOrderStatuses, formatHlPrice, formatHlSize,
+  hlPriceError, hlSizeError, isPositiveDecimal, marketOrderPrice, type HlOrderStatus,
+} from '../hl-format.js';
 
 // ─── shared helpers ──────────────────────────────────────────────────────
 
@@ -23,14 +27,69 @@ function getSubAccountId(w: PerpSubAccount): string {
 }
 
 function getSubAccountLabel(w: PerpSubAccount): string {
-  const name = w.name ?? 'Unnamed';
+  const name = sanitizeTerminal(w.name ?? 'Unnamed');
   const def = w.isDefault ? chalk.dim(' (default)') : '';
   return `${name}${def}`;
 }
 
 /** Plain-text wallet label (no colors) for transaction confirmation rows. */
 function walletText(w: PerpSubAccount): string {
-  return `${w.name ?? 'Unnamed'}${w.isDefault ? ' (default)' : ''}`;
+  return `${sanitizeTerminal(w.name ?? 'Unnamed')}${w.isDefault ? ' (default)' : ''}`;
+}
+
+/** "Stop Market · reduce-only · trigger $95,000" for open orders that carry these details. */
+function describeOpenOrder(o: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (o.orderType) parts.push(sanitizeTerminal(o.orderType));
+  if (o.reduceOnly === true) parts.push('reduce-only');
+  if (o.isTrigger === true && Number(o.triggerPx) > 0) parts.push(`trigger $${Number(o.triggerPx).toLocaleString()}`);
+  if (o.isPositionTpsl === true) parts.push('position TP/SL');
+  return parts.join(' · ');
+}
+
+/** Reduce-only and TP/SL trigger orders protect an open position. */
+function protectsPosition(o: Record<string, unknown>): boolean {
+  return o.reduceOnly === true || o.isTrigger === true || o.isPositionTpsl === true;
+}
+
+/** First rejection message Hyperliquid returned for an order, if any. */
+function orderRejection(data: unknown): string | undefined {
+  const rejected = extractOrderStatuses(data)?.find((s) => s.kind === 'error');
+  return rejected?.kind === 'error' ? sanitizeTerminal(rejected.message) : undefined;
+}
+
+/**
+ * Report what Hyperliquid did with a single order. Hyperliquid answers "ok"
+ * even when an order is rejected (no liquidity for an IOC, tick size, $10
+ * minimum…), so check the per-order status and fail loudly on a rejection
+ * instead of claiming the order went through.
+ */
+function reportOrderOutcome(
+  data: unknown,
+  ctx: { symbol: string; size: string; wallet: string; ioc: boolean; close?: boolean },
+): void {
+  const rejection = orderRejection(data);
+  if (rejection) {
+    throw new Error(`Hyperliquid rejected the ${ctx.close ? 'close ' : ''}order: ${rejection}`);
+  }
+  const statuses = extractOrderStatuses(data) ?? [];
+  const fill = statuses.find((s): s is Extract<HlOrderStatus, { kind: 'filled' }> => s.kind === 'filled');
+  if (fill) {
+    success(`${ctx.close ? 'Closed' : 'Filled'} ${fill.totalSz} ${ctx.symbol} @ $${fill.avgPx} on ${ctx.wallet}`);
+    if (Number(fill.totalSz) < Number(ctx.size)) {
+      warn(`Only ${fill.totalSz} of ${ctx.size} filled; the rest was cancelled (immediate-or-cancel).`
+        + (ctx.close ? ' Part of the position is still open.' : ''));
+    }
+    return;
+  }
+  if (statuses.some((s) => s.kind === 'resting')) {
+    success(`Order placed on ${ctx.wallet} (resting on the order book).`);
+    return;
+  }
+  success(ctx.close
+    ? `Close order submitted: ${ctx.symbol} ${ctx.size} on ${ctx.wallet}`
+    : `Order submitted on ${ctx.wallet}!`);
+  if (ctx.ioc) info('The response had no fill details. Confirm with: minara perps positions');
 }
 
 /** Help text for `-y` on commands whose transaction confirmation cannot be skipped. */
@@ -308,8 +367,8 @@ function getAllStrategiesForWallet(states: AutopilotState[], walletId: string, i
 }
 
 function strategyDisplayName(s: AutopilotState): string {
-  if (s.name) return s.name;
-  if (s.strategyId) return s.strategyId.length > 12 ? s.strategyId.slice(0, 12) + '…' : s.strategyId;
+  if (s.name) return sanitizeTerminal(s.name);
+  if (s.strategyId) return sanitizeTerminal(s.strategyId.length > 12 ? s.strategyId.slice(0, 12) + '…' : s.strategyId);
   return 'Unnamed';
 }
 
@@ -580,7 +639,7 @@ const orderCmd = new Command('order')
     }
 
     for (const [flag, value] of [['--price', opts.price], ['--size', opts.size]] as const) {
-      if (value !== undefined && !(Number(value) > 0)) {
+      if (value !== undefined && !isPositiveDecimal(value)) {
         throw new Error(`${flag} must be a positive number`);
       }
     }
@@ -611,7 +670,9 @@ const orderCmd = new Command('order')
     info('Building a Hyperliquid perps order…');
 
     const dataSpin = spinner('Fetching market data…');
-    const address = await perpsApi.getPerpsAddress(creds.accessToken);
+    // Leverage is per wallet: read it from the wallet this order goes to. A
+    // sub-wallet must never show the default wallet's leverage.
+    const address = walletId ? (wallet.address ?? null) : await perpsApi.getPerpsAddress(creds.accessToken);
     const [assets, leverages] = await Promise.all([
       perpsApi.getAssetMeta(),
       address ? perpsApi.getUserLeverage(address) : Promise.resolve([]),
@@ -668,9 +729,11 @@ const orderCmd = new Command('order')
 
     const currentLev = leverageMap.get(asset.toUpperCase());
     if (currentLev) {
-      info(`Current leverage: ${currentLev.value}x (${currentLev.type})`);
+      info(`Current leverage on ${getSubAccountLabel(wallet)}: ${currentLev.value}x (${currentLev.type})`);
+    } else if (!address) {
+      warn(`Could not read the leverage of ${getSubAccountLabel(wallet)}.`);
     } else {
-      info(`No leverage set for ${asset} — use 'minara perps leverage' to configure`);
+      info(`No leverage set for ${asset} on ${getSubAccountLabel(wallet)} — use 'minara perps leverage' to configure`);
     }
 
     // ── Order Type ───────────────────────────────────────────────────────
@@ -718,8 +781,7 @@ const orderCmd = new Command('order')
         marketPx = Number(opts.price);
         info(`Market order at ~$${marketPx}`);
       } else if (marketPx && marketPx > 0) {
-        const slippagePx = isBuy ? marketPx * 1.01 : marketPx * 0.99;
-        limitPx = slippagePx.toPrecision(5);
+        limitPx = marketOrderPrice(marketPx, isBuy, assetMeta?.szDecimals ?? 0);
         info(`Market order at ~$${marketPx}`);
       } else if (nonInteractive) {
         console.error(chalk.red('✖'), `Could not fetch current price for ${asset}. Use --price to specify.`);
@@ -779,6 +841,23 @@ const orderCmd = new Command('order')
       });
     }
 
+    // ── Hyperliquid tick / lot / minimum value ───────────────────────────
+    // Without asset metadata only the universal limits apply (≤ 6 decimals).
+    const priceErr = hlPriceError(limitPx, assetMeta?.szDecimals ?? 0);
+    if (priceErr) {
+      const hint = isPositiveDecimal(limitPx)
+        ? ` (nearest valid: ${formatHlPrice(Number(limitPx), assetMeta?.szDecimals ?? 0)})` : '';
+      throw new Error(`Price ${limitPx} ${priceErr} for ${asset} on Hyperliquid${hint}`);
+    }
+    const sizeErr = hlSizeError(sz, assetMeta?.szDecimals ?? Number.POSITIVE_INFINITY);
+    if (sizeErr) throw new Error(`Size ${sz} ${sizeErr} for ${asset} on Hyperliquid`);
+    limitPx = canonicalDecimal(limitPx);
+    sz = canonicalDecimal(sz);
+    const notional = Number(sz) * (marketPx ?? Number(limitPx));
+    if (!reduceOnly && notional < HL_MIN_ORDER_USD) {
+      throw new Error(`Order value ~${fmt(notional)} is below Hyperliquid's $${HL_MIN_ORDER_USD} minimum. Increase --size.`);
+    }
+
     const order: PerpsOrder = {
       a: asset,
       b: isBuy,
@@ -794,22 +873,28 @@ const orderCmd = new Command('order')
 
     const priceLabel = orderType === 'market' ? `Market (~$${marketPx ?? limitPx})` : `$${limitPx}`;
 
-    const levLabel = currentLev ? `${currentLev.value}x (${currentLev.type})` : '—';
+    const levLabel = currentLev ? `${currentLev.value}x (${currentLev.type})` : (address ? '—' : 'unknown');
 
     console.log('');
     console.log(chalk.bold('Order Preview:'));
+    console.log(`  Wallet       : ${getSubAccountLabel(wallet)}`);
     console.log(`  Asset        : ${chalk.bold(order.a)}`);
     console.log(`  Side         : ${formatOrderSide(order.b ? 'buy' : 'sell')}`);
     console.log(`  Leverage     : ${chalk.cyan(levLabel)}`);
     console.log(`  Type         : ${orderType === 'market' ? 'Market (IOC)' : 'Limit (GTC)'}`);
     console.log(`  Price        : ${chalk.yellow(priceLabel)}`);
     console.log(`  Size         : ${chalk.bold(order.s)}`);
+    console.log(`  Notional     : ~${fmt(notional)}`);
     console.log(`  Reduce Only  : ${order.r ? chalk.yellow('Yes') : 'No'}`);
     console.log(`  Grouping     : ${grouping}`);
     console.log('');
 
     if (!opts.yes) {
-      await requireTransactionConfirmation(`Perps ${order.b ? 'LONG' : 'SHORT'} ${order.a} · size ${order.s} @ ${priceLabel}`);
+      await requireTransactionConfirmation(`Perps ${order.b ? 'LONG' : 'SHORT'} ${order.a} · size ${order.s} @ ${priceLabel}`, undefined, {
+        side: order.b ? 'buy' : 'sell',
+        amount: `${order.s} ${order.a} (~${fmt(notional)})`,
+        extra: [['Wallet', walletText(wallet)], ['Leverage', levLabel]],
+      });
     }
     await requireTouchId();
 
@@ -817,7 +902,9 @@ const orderCmd = new Command('order')
     const res = await perpsApi.placeOrders(creds.accessToken, { orders: [order], grouping, subAccountId: walletId });
     spin.stop();
     assertApiOk(res, 'Order placement failed');
-    success(`Order submitted on ${getSubAccountLabel(wallet)}!`);
+    reportOrderOutcome(res.data, {
+      symbol: order.a, size: order.s, wallet: getSubAccountLabel(wallet), ioc: orderType === 'market',
+    });
     printTxResult(res.data);
   }));
 
@@ -862,21 +949,39 @@ const cancelCmd = new Command('cancel')
       choices: openOrders.map((o) => {
         const side = o.side === 'B' ? chalk.green('BUY') : chalk.red('SELL');
         const px = `$${Number(o.limitPx ?? 0).toLocaleString()}`;
+        const kind = describeOpenOrder(o);
         return {
-          name: `${chalk.bold(String(o.coin ?? '').padEnd(6))} ${side}  ${o.sz} @ ${chalk.yellow(px)}  ${chalk.dim(`oid:${o.oid}`)}`,
+          name: `${chalk.bold(sanitizeTerminal(o.coin ?? '').padEnd(6))} ${side}  ${sanitizeTerminal(o.sz)} @ ${chalk.yellow(px)}`
+            + `${kind ? `  ${chalk.cyan(kind)}` : ''}  ${chalk.dim(`oid:${sanitizeTerminal(o.oid)}`)}`,
           value: o,
         };
       }),
     });
 
-    if (!opts.yes) {
-      const sideLabel = selected.side === 'B' ? 'BUY' : 'SELL';
-      const ok = await confirm({
-        message: `Cancel ${sideLabel} ${selected.coin} ${selected.sz} @ $${Number(selected.limitPx ?? 0).toLocaleString()}?`,
-        default: false,
-      });
-      if (!ok) return;
+    // Cancelling can leave a position without its stop-loss / take-profit,
+    // so it goes through the same confirmation and Touch ID as placing orders.
+    const sideLabel = selected.side === 'B' ? 'BUY' : 'SELL';
+    const coin = sanitizeTerminal(selected.coin ?? '');
+    const kind = describeOpenOrder(selected);
+    if (protectsPosition(selected)) {
+      warn(`This ${kind || 'order'} protects an open ${coin} position. Cancelling it leaves the position without it.`);
     }
+    if (!opts.yes) {
+      await requireTransactionConfirmation(
+        `Cancel ${sideLabel} ${coin} ${sanitizeTerminal(selected.sz)} @ $${Number(selected.limitPx ?? 0).toLocaleString()}`,
+        undefined,
+        {
+          side: `cancel ${sideLabel.toLowerCase()}`,
+          amount: `${sanitizeTerminal(selected.sz)} ${coin}`,
+          extra: [
+            ['Wallet', walletText(wallet)],
+            ...(kind ? [['Order type', kind] as [string, string]] : []),
+            ['Order ID', sanitizeTerminal(selected.oid)],
+          ],
+        },
+      );
+    }
+    await requireTouchId();
 
     const cancelSpin = spinner('Cancelling…');
     const res = await perpsApi.cancelOrders(creds.accessToken, {
@@ -965,26 +1070,29 @@ const closeCmd = new Command('close')
         const assetMeta = assets.find((a) => a.name.toUpperCase() === symbol.toUpperCase());
         const marketPx = assetMeta?.markPx;
 
-        if (!marketPx || marketPx <= 0) {
+        if (!assetMeta || !marketPx || marketPx <= 0) {
           results.push({ symbol, side, success: false, error: 'Could not fetch price' });
           continue;
         }
 
-        const slippagePx = isBuy ? marketPx * 1.01 : marketPx * 0.99;
-        const limitPx = slippagePx.toPrecision(5);
-
-        const order: PerpsOrder = {
-          a: symbol,
-          b: isBuy,
-          p: limitPx,
-          s: sz,
-          r: true,
-          t: { limit: { tif: 'Ioc' } },
-        };
-
         try {
+          const order: PerpsOrder = {
+            a: symbol,
+            b: isBuy,
+            p: marketOrderPrice(marketPx, isBuy, assetMeta.szDecimals),
+            s: formatHlSize(Number(sz), assetMeta.szDecimals),
+            r: true,
+            t: { limit: { tif: 'Ioc' } },
+          };
           const orderRes = await perpsApi.placeOrders(creds.accessToken, { orders: [order], grouping: 'na', subAccountId: walletId });
-          if (orderRes.success) {
+          const rejection = orderRes.success ? orderRejection(orderRes.data) : undefined;
+          const fill = extractOrderStatuses(orderRes.data)
+            ?.find((st): st is Extract<HlOrderStatus, { kind: 'filled' }> => st.kind === 'filled');
+          if (rejection) {
+            results.push({ symbol, side, success: false, error: rejection });
+          } else if (orderRes.success && fill && Number(fill.totalSz) < Number(order.s)) {
+            results.push({ symbol, side, success: false, error: `only ${fill.totalSz} of ${order.s} filled; part of the position is still open` });
+          } else if (orderRes.success) {
             results.push({ symbol, side, success: true });
           } else {
             const errMsg = orderRes.error ? `${orderRes.error.code}: ${orderRes.error.message}` : 'Unknown error';
@@ -1011,8 +1119,9 @@ const closeCmd = new Command('close')
       if (failed.length > 0) {
         warn(`Failed to close ${failed.length} position(s):`);
         failed.forEach((r) => {
-          console.log(`  ✗ ${r.symbol} ${r.side.toUpperCase()}: ${r.error}`);
+          console.log(`  ✗ ${sanitizeTerminal(r.symbol)} ${r.side.toUpperCase()}: ${sanitizeTerminal(r.error)}`);
         });
+        process.exitCode = 1;
       }
     };
 
@@ -1076,19 +1185,16 @@ const closeCmd = new Command('close')
     const assetMeta = assets.find((a) => a.name.toUpperCase() === symbol.toUpperCase());
     const marketPx = assetMeta?.markPx;
 
-    if (!marketPx || marketPx <= 0) {
+    if (!assetMeta || !marketPx || marketPx <= 0) {
       warn(`Could not fetch current price for ${symbol}. Cannot place market close order.`);
       return;
     }
 
-    const slippagePx = isBuy ? marketPx * 1.01 : marketPx * 0.99;
-    const limitPx = slippagePx.toPrecision(5);
-
     const order: PerpsOrder = {
       a: symbol,
       b: isBuy,
-      p: limitPx,
-      s: sz,
+      p: marketOrderPrice(marketPx, isBuy, assetMeta.szDecimals),
+      s: formatHlSize(Number(sz), assetMeta.szDecimals),
       r: true,
       t: { limit: { tif: 'Ioc' } },
     };
@@ -1110,7 +1216,9 @@ const closeCmd = new Command('close')
     const orderRes = await perpsApi.placeOrders(creds.accessToken, { orders: [order], grouping: 'na', subAccountId: walletId });
     orderSpin.stop();
     assertApiOk(orderRes, 'Close position failed');
-    success(`Position closed — ${sideLabel} ${symbol} ${sz}`);
+    reportOrderOutcome(orderRes.data, {
+      symbol, size: order.s, wallet: getSubAccountLabel(wallet), ioc: true, close: true,
+    });
     printTxResult(orderRes.data);
   }));
 
@@ -1969,7 +2077,7 @@ const walletsCmd = new Command('wallets')
       }
       const defLabel = w.isDefault ? chalk.cyan(' (default)') : '';
 
-      console.log(`  ${chalk.bold(w.name ?? 'Unnamed')}${defLabel}  ${apLabel}`);
+      console.log(`  ${chalk.bold(sanitizeTerminal(w.name ?? 'Unnamed'))}${defLabel}  ${apLabel}`);
       if (w.address) {
         console.log(`    Address   : ${chalk.yellow(w.address)}`);
       }
@@ -2377,13 +2485,13 @@ const askCmd = new Command('ask')
     }
 
     const isBuy = side === 'buy';
+    const szDecimals = symbolMeta?.szDecimals ?? 4;
     // Slippage bound from the live mark price (not the AI's entry price)
-    const slippagePx = isBuy ? markPx * 1.01 : markPx * 0.99;
     const order: PerpsOrder = {
       a: symbol,
       b: isBuy,
-      p: slippagePx.toPrecision(5),
-      s: String(size),
+      p: marketOrderPrice(markPx, isBuy, szDecimals),
+      s: formatHlSize(size, szDecimals),
       r: false,
       t: { limit: { tif: 'Ioc' } },
     };
@@ -2406,7 +2514,9 @@ const askCmd = new Command('ask')
     const orderRes = await perpsApi.placeOrders(creds.accessToken, { orders: [order], grouping: 'na', subAccountId: orderWalletId });
     orderSpin.stop();
     assertApiOk(orderRes, 'Order placement failed');
-    success(`Order submitted on ${getSubAccountLabel(orderWallet)}!`);
+    reportOrderOutcome(orderRes.data, {
+      symbol, size: order.s, wallet: getSubAccountLabel(orderWallet), ioc: true,
+    });
     printTxResult(orderRes.data);
   }));
 
@@ -2447,6 +2557,9 @@ export function buildQuickOrderPlan(
   const size = Math.floor(raw * factor) / factor;
   if (!(size > 0)) {
     return { error: 'Resulting position size is too small for this asset.' };
+  }
+  if (size * markPx < HL_MIN_ORDER_USD) {
+    return { error: `Order value ~$${(size * markPx).toFixed(2)} is below Hyperliquid's $${HL_MIN_ORDER_USD} minimum — quick order disabled.` };
   }
   return { markPx, size, capped };
 }

@@ -188,6 +188,47 @@ describe('config module', () => {
 
       expect(cfg.baseUrl).toBe('https://custom.api.com');
     });
+    it('flags a truncated config instead of silently dropping its settings (M-353)', async () => {
+      const dir = join(tempDir, '.minara');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'config.json'), '{"touchId": true, "confirmBefore');
+      const { loadConfig } = await importConfig();
+
+      const cfg = loadConfig();
+      expect(cfg.loadError).toMatch(/could not read/);
+      expect(cfg.baseUrl).toBe('https://api.minara.ai');
+    });
+
+    it('flags a config that is not a JSON object', async () => {
+      const dir = join(tempDir, '.minara');
+      mkdirSync(dir, { recursive: true });
+      const { loadConfig } = await importConfig();
+      for (const raw of ['null', '[]', '42']) {
+        writeFileSync(join(dir, 'config.json'), raw);
+        expect(loadConfig().loadError, raw).toMatch(/does not contain a JSON object/);
+      }
+    });
+
+    it('never stores loadError, and saving over a damaged file repairs it', async () => {
+      const dir = join(tempDir, '.minara');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'config.json'), '{"touch');
+      const { saveConfig, loadConfig } = await importConfig();
+
+      saveConfig({ touchId: true, loadError: 'should not be saved' });
+      const saved = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf-8'));
+      expect(saved.loadError).toBeUndefined();
+      expect(saved.touchId).toBe(true);
+      expect(loadConfig().loadError).toBeUndefined();
+    });
+
+    it('writes atomically: no temp files are left behind', async () => {
+      const { saveConfig, saveCredentials } = await importConfig();
+      saveConfig({ touchId: false });
+      saveCredentials({ accessToken: 'tok' });
+      const { readdirSync } = await import('node:fs');
+      expect(readdirSync(join(tempDir, '.minara')).sort()).toEqual(['config.json', 'credentials.json']);
+    });
   });
 
   // ── File permissions ────────────────────────────────────────────────

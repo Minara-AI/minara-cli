@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSync, renameSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Credentials } from './types.js';
@@ -27,11 +27,22 @@ function ensureDir(): void {
 }
 
 /**
- * Write a private file. `mode` in writeFileSync only applies when the file is
- * created, so permissions are re-applied explicitly for pre-existing files.
+ * Write a private file atomically: write a temp file next to it, then rename
+ * it over the target, so an interrupted write (crash, full disk, Ctrl-C)
+ * leaves either the old file or the new one, never a truncated file.
+ * `mode` in writeFileSync only applies when the file is created, so
+ * permissions are re-applied explicitly.
  */
 function writePrivateFile(path: string, content: string): void {
-  writeFileSync(path, content, { encoding: 'utf-8', mode: 0o600 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, content, { encoding: 'utf-8', mode: 0o600, flush: true });
+    tightenMode(tmp, 0o600);
+    renameSync(tmp, path);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* already gone */ }
+    throw err;
+  }
   tightenMode(path, 0o600);
 }
 
@@ -76,6 +87,12 @@ export interface AppConfig {
   baseUrl: string;
   touchId?: boolean;
   confirmBeforeTransaction?: boolean;
+  /**
+   * Set (never saved) when config.json exists but could not be read or
+   * parsed. Protections it may have enabled are unknown, so fund operations
+   * refuse to run until the file is fixed or reset (fail closed).
+   */
+  loadError?: string;
 }
 
 export const DEFAULT_BASE_URL = 'https://api.minara.ai';
@@ -87,18 +104,36 @@ const DEFAULT_CONFIG: AppConfig = {
 
 export function loadConfig(): AppConfig {
   if (!existsSync(CONFIG_FILE)) return { ...DEFAULT_CONFIG };
+  let parsed: unknown;
   try {
-    const raw = readFileSync(CONFIG_FILE, 'utf-8');
-    return { ...DEFAULT_CONFIG, ...JSON.parse(raw) };
-  } catch {
-    return { ...DEFAULT_CONFIG };
+    parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf-8'));
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { ...DEFAULT_CONFIG, loadError: `could not read ${CONFIG_FILE}: ${reason}` };
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ...DEFAULT_CONFIG, loadError: `${CONFIG_FILE} does not contain a JSON object` };
+  }
+  const { loadError: _ignored, ...stored } = parsed as Partial<AppConfig>;
+  return { ...DEFAULT_CONFIG, ...stored };
+}
+
+/**
+ * Message for fund operations when config.json is unreadable. Touch ID or
+ * transaction confirmation may have been enabled in the damaged file, so the
+ * CLI refuses rather than silently running without them.
+ */
+export function configLoadErrorMessage(loadError: string): string {
+  return `Your Minara config is damaged (${loadError}). `
+    + 'Fund operations are blocked because Touch ID / transaction confirmation settings in it cannot be read. '
+    + 'Fix the file, or run `minara config` to rewrite it.';
 }
 
 export function saveConfig(config: Partial<AppConfig>): void {
   ensureDir();
-  const current = loadConfig();
-  const merged = { ...current, ...config };
+  const { loadError: _ignored, ...current } = loadConfig();
+  const { loadError: _ignored2, ...update } = config;
+  const merged = { ...current, ...update };
   writePrivateFile(CONFIG_FILE, JSON.stringify(merged, null, 2));
 }
 

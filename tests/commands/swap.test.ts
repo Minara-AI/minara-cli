@@ -183,16 +183,120 @@ describe('swap quote preview', () => {
     expect(txConfirm).toHaveBeenCalledOnce();
   });
 
-  it('does not fetch a quote with -y (no prompt to inform)', async () => {
+  function captureExit() {
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...a) => { errors.push(a.join(' ')); });
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    return { errors, exitSpy };
+  }
+
+  it('fetches and shows the quote with -y too (M-337 / M-348)', async () => {
     const { swapCommand, lookup, swapsApi, simulateApi } = await fresh();
     lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: true, data: [SIM_RESULT] as never });
     swapsApi.mockResolvedValue({ success: true, data: [{ txId: 'tx' }] });
-    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
 
     await swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '-y'], { from: 'user' });
 
-    expect(simulateApi).not.toHaveBeenCalled();
+    expect(logs.join('\n')).toContain('Slippage');
+    expect(simulateApi.mock.invocationCallOrder[0]).toBeLessThan(swapsApi.mock.invocationCallOrder[0]);
+  });
+
+  it('never sends an unattended (-y) swap without a quote', async () => {
+    const { swapCommand, lookup, swapsApi, simulateApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: false, error: { code: 500, message: 'down' } });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { errors, exitSpy } = captureExit();
+
+    await expect(swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '-y'], { from: 'user' }))
+      .rejects.toThrow('exit');
+    expect(errors.join('\n')).toContain('could not fetch a quote');
+    expect(swapsApi).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('refuses a quote whose slippage tolerance is above the limit (M-333)', async () => {
+    const { swapCommand, lookup, txConfirm, swapsApi, simulateApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: true, data: [{ ...SIM_RESULT, slippageBps: 1500 }] as never });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { errors, exitSpy } = captureExit();
+
+    await expect(swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100'], { from: 'user' }))
+      .rejects.toThrow('exit');
+    expect(errors.join('\n')).toContain('quoted slippage tolerance 15% is above the 10% limit');
+    expect(txConfirm).not.toHaveBeenCalled();
+    expect(swapsApi).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('--max-slippage raises the limit', async () => {
+    const { swapCommand, lookup, txConfirm, swapsApi, simulateApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: true, data: [{ ...SIM_RESULT, slippageBps: 1500 }] as never });
+    swapsApi.mockResolvedValue({ success: true, data: [{ txId: 'tx' }] });
+    txConfirm.mockResolvedValue(undefined);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '--max-slippage', '20'], { from: 'user' });
+
     expect(swapsApi).toHaveBeenCalled();
+  });
+
+  it('refuses a quote whose price impact is above the limit, even with -y', async () => {
+    const { swapCommand, lookup, swapsApi, simulateApi } = await fresh();
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: true, data: [{ ...SIM_RESULT, priceImpact: '25.4' }] as never });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { errors, exitSpy } = captureExit();
+
+    await expect(swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '-y'], { from: 'user' }))
+      .rejects.toThrow('exit');
+    expect(errors.join('\n')).toContain('quoted price impact 25.4% is above the 10% limit');
+    expect(swapsApi).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('with -y --json the quote is not printed (stdout stays one JSON result) but still checked', async () => {
+    const { swapCommand, lookup, swapsApi, simulateApi } = await fresh();
+    const formatters = await import('../../src/formatters.js');
+    formatters.setRawJson(true);
+    lookup.mockResolvedValueOnce({ symbol: 'BONK', name: 'Bonk', address: 'DezX', chain: 'solana' });
+    simulateApi.mockResolvedValue({ success: true, data: [SIM_RESULT] as never });
+    swapsApi.mockResolvedValue({ success: true, data: [{ txId: 'tx' }] });
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+
+    try {
+      await swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '-y'], { from: 'user' });
+    } finally {
+      formatters.setRawJson(false);
+    }
+    expect(simulateApi).toHaveBeenCalled();
+    expect(logs.join('\n')).not.toContain('slippageBps');
+  });
+
+  it('quoteLimitError', async () => {
+    const { quoteLimitError } = await import('../../src/commands/swap.js');
+    const limits = { maxSlippagePct: 10, maxPriceImpactPct: 10 };
+    expect(quoteLimitError(SIM_RESULT as never, limits)).toBeNull();
+    expect(quoteLimitError({ ...SIM_RESULT, priceImpact: '-1' } as never, limits)).toBeNull(); // negligible
+    expect(quoteLimitError({ ...SIM_RESULT, priceImpact: null } as never, limits)).toBeNull();
+    expect(quoteLimitError({ ...SIM_RESULT, slippageBps: 1001 } as never, limits)).toMatch(/10.01%/);
+    expect(quoteLimitError({ error: 'NO_ROUTE', message: 'no route' } as never, limits)).toBe('the quote failed: no route');
+  });
+
+  it('rejects an invalid --max-slippage', async () => {
+    const { swapCommand } = await fresh();
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { errors, exitSpy } = captureExit();
+    await expect(swapCommand.parseAsync(['-s', 'buy', '-t', '$BONK', '-a', '100', '--max-slippage', '1e9'], { from: 'user' }))
+      .rejects.toThrow('exit');
+    expect(errors.join('\n')).toContain('--max-slippage must be a percentage');
+    exitSpy.mockRestore();
   });
 
   it('rejects --chain that does not match the token', async () => {

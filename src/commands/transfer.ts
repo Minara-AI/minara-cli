@@ -3,7 +3,7 @@ import { input } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { transfer } from '../api/crosschain.js';
 import { requireAuth } from '../config.js';
-import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain } from '../utils.js';
+import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain, recipientAddressWarning, warn } from '../utils.js';
 import type { Chain } from '../types.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult } from '../formatters.js';
@@ -62,6 +62,8 @@ export const transferCommand = new Command('transfer')
       message: 'Recipient address:',
       validate: (v) => validateAddress(v, chain),
     })).trim();
+    const recipientWarning = recipientAddressWarning(recipient, chain);
+    if (recipientWarning) warn(recipientWarning);
 
     // ── 5. Confirm & Touch ID ──────────────────────────────────────────
     if (!opts.yes) {

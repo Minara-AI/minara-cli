@@ -6,8 +6,46 @@ import { get } from '../api/client.js';
 import { requireAuth } from '../config.js';
 import { success, info, warn, spinner, assertApiOk, wrapAction, requireTransactionConfirmation, lookupToken, normalizeChain, assertTokenOnChain } from '../utils.js';
 import { requireTouchId } from '../touchid.js';
-import { printTxResult, printSwapSimulation } from '../formatters.js';
+import { printTxResult, printSwapSimulation, isRawJson } from '../formatters.js';
 import type { SwapSide, Chain, CrossChainSwapsSimulateItem } from '../types.js';
+
+/** Default upper bounds for the quote; override with --max-slippage / --max-price-impact. */
+export const DEFAULT_MAX_SLIPPAGE_PCT = 10;
+export const DEFAULT_MAX_PRICE_IMPACT_PCT = 10;
+
+/**
+ * Why a quote should not be executed, or null if it is within bounds.
+ *
+ * The swap endpoint takes no slippage or minimum-output parameter, so the CLI
+ * cannot bind execution to the quote. What it can do is refuse to send a swap
+ * whose quoted slippage tolerance or price impact is beyond the user's limit.
+ */
+export function quoteLimitError(
+  item: CrossChainSwapsSimulateItem,
+  limits: { maxSlippagePct: number; maxPriceImpactPct: number },
+): string | null {
+  if ('error' in item) return `the quote failed: ${item.message ?? item.error}`;
+  const slippagePct = Number(item.slippageBps) / 100;
+  if (Number.isFinite(slippagePct) && slippagePct > limits.maxSlippagePct) {
+    return `quoted slippage tolerance ${slippagePct}% is above the ${limits.maxSlippagePct}% limit (--max-slippage)`;
+  }
+  const impact = Number(item.priceImpact);
+  // -1 means "negligible / not computed"
+  if (item.priceImpact !== null && item.priceImpact !== undefined && Number.isFinite(impact) && impact !== -1
+      && Math.abs(impact) > limits.maxPriceImpactPct) {
+    return `quoted price impact ${impact}% is above the ${limits.maxPriceImpactPct}% limit (--max-price-impact)`;
+  }
+  return null;
+}
+
+function parsePercentOption(value: string | undefined, flag: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  if (!/^\d+(\.\d+)?$/.test(value.trim()) || !(n > 0) || n > 100) {
+    throw new Error(`${flag} must be a percentage between 0 and 100`);
+  }
+  return n;
+}
 
 export const swapCommand = new Command('swap')
   .description('Swap tokens (cross-chain spot trading)')
@@ -17,8 +55,14 @@ export const swapCommand = new Command('swap')
   .option('-c, --chain <chain>', 'Blockchain (ethereum, base, solana, etc.)')
   .option('-y, --yes', 'Skip confirmation')
   .option('--dry-run', 'Simulate without executing')
+  .option('--max-slippage <percent>', `Refuse quotes with a slippage tolerance above this (default ${DEFAULT_MAX_SLIPPAGE_PCT})`)
+  .option('--max-price-impact <percent>', `Refuse quotes with a price impact above this (default ${DEFAULT_MAX_PRICE_IMPACT_PCT})`)
   .action(wrapAction(async (opts) => {
     const creds = requireAuth();
+    const limits = {
+      maxSlippagePct: parsePercentOption(opts.maxSlippage, '--max-slippage', DEFAULT_MAX_SLIPPAGE_PCT),
+      maxPriceImpactPct: parsePercentOption(opts.maxPriceImpact, '--max-price-impact', DEFAULT_MAX_PRICE_IMPACT_PCT),
+    };
 
     // ── 0. Validate CLI options early ────────────────────────────────────
     if (opts.amount) {
@@ -126,27 +170,38 @@ export const swapCommand = new Command('swap')
       return;
     }
 
-    // ── 6. Quote preview ─────────────────────────────────────────────────
-    // Show expected output, fees, slippage and price impact before the user
-    // approves, instead of only echoing their own input back.
-    if (!opts.yes) {
-      const quoteSpin = spinner('Fetching quote…');
-      let quoteShown = false;
-      try {
-        const quoteRes = await swapsSimulate(creds.accessToken, [{
-          chain, side, tokenAddress: tokenInfo.address, buyUsdAmountOrSellTokenAmount: amount,
-        }]);
-        quoteSpin.stop();
-        if (quoteRes?.success && Array.isArray(quoteRes.data) && quoteRes.data.length > 0) {
-          for (const item of quoteRes.data) printSwapSimulation(item);
-          quoteShown = true;
+    // ── 6. Quote preview and limits ──────────────────────────────────────
+    // Always fetched, also with -y: show expected output, fees, slippage and
+    // price impact, and refuse quotes beyond the slippage / price-impact
+    // limits. (With -y --json the quote is not printed, so stdout stays a
+    // single JSON result, but the limits still apply.)
+    const quoteSpin = spinner('Fetching quote…');
+    let quote: CrossChainSwapsSimulateItem[] | undefined;
+    try {
+      const quoteRes = await swapsSimulate(creds.accessToken, [{
+        chain, side, tokenAddress: tokenInfo.address, buyUsdAmountOrSellTokenAmount: amount,
+      }]);
+      if (quoteRes?.success && Array.isArray(quoteRes.data) && quoteRes.data.length > 0) quote = quoteRes.data;
+    } catch {
+      // handled below
+    }
+    quoteSpin.stop();
+
+    if (quote) {
+      if (!(opts.yes && isRawJson())) for (const item of quote) printSwapSimulation(item);
+      const problem = quote.map((item) => quoteLimitError(item, limits)).find((e) => e !== null);
+      if (problem) {
+        if (problem.startsWith('the quote failed') && !opts.yes) {
+          warn(`Not recommended: ${problem}.`);
+        } else {
+          throw new Error(`Swap not sent: ${problem}.`);
         }
-      } catch {
-        quoteSpin.stop();
       }
-      if (!quoteShown) {
-        warn('Could not fetch a quote — expected output, fees and slippage are unknown.');
-      }
+    } else if (opts.yes) {
+      // Nobody reviews an unattended swap: never send one blind
+      throw new Error('Swap not sent: could not fetch a quote. Run without -y to review and confirm it manually.');
+    } else {
+      warn('Could not fetch a quote — expected output, fees and slippage are unknown.');
     }
 
     // ── 7. Confirm & Touch ID ──────────────────────────────────────────

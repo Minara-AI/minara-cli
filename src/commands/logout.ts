@@ -1,14 +1,14 @@
 import { Command } from 'commander';
 import { confirm } from '@inquirer/prompts';
-import chalk from 'chalk';
 import { logout as logoutApi } from '../api/auth.js';
 import { loadCredentials, clearCredentials } from '../config.js';
-import { success, warn, spinner, wrapAction } from '../utils.js';
+import { success, warn, spinner, wrapAction, sanitizeTerminal } from '../utils.js';
 
 export const logoutCommand = new Command('logout')
   .description('Logout from your Minara account')
   .option('-y, --yes', 'Skip confirmation')
-  .action(wrapAction(async (opts: { yes?: boolean }) => {
+  .option('--local', 'Only remove local credentials, even if the server session cannot be revoked')
+  .action(wrapAction(async (opts: { yes?: boolean; local?: boolean }) => {
     const creds = loadCredentials();
     if (!creds?.accessToken) {
       warn('You are not logged in.');
@@ -24,13 +24,33 @@ export const logoutCommand = new Command('logout')
     }
 
     const spin = spinner('Logging out…');
+    let failure: string | undefined;
     try {
-      await logoutApi(creds.accessToken);
-    } catch {
-      // Server-side logout failure is non-critical — we still clear local creds
-      console.log(chalk.dim('Note: Server-side session invalidation skipped.'));
+      const res = await logoutApi(creds.accessToken);
+      if (!res.success && res.error?.code !== 401) {
+        // 401 means the session is already invalid on the server: nothing to revoke
+        failure = sanitizeTerminal(res.error?.message ?? 'unknown error');
+      }
+    } catch (err) {
+      failure = sanitizeTerminal(err instanceof Error ? err.message : String(err));
     }
+    spin.stop();
+
+    if (failure && !opts.local) {
+      // Keep the token so the user can retry: once it is deleted locally the
+      // server session can no longer be revoked from this machine.
+      throw new Error(
+        `Could not revoke your session on the server (${failure}). `
+        + 'Your local credentials were kept so you can retry `minara logout`. '
+        + 'To remove them anyway, run `minara logout --local`.',
+      );
+    }
+
     clearCredentials();
-    spin.succeed('Logged out');
-    success('Local credentials cleared.');
+    if (failure) {
+      warn(`The server session could not be revoked (${failure}); it stays valid until it expires.`);
+      success('Local credentials cleared.');
+    } else {
+      success('Logged out: server session revoked and local credentials cleared.');
+    }
   }));

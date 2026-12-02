@@ -79,10 +79,10 @@ describe('auth API', () => {
   });
 
   describe('logout', () => {
-    it('should POST /auth/logout with auth token', async () => {
+    it('should POST /auth/logout with auth token and no re-login on 401', async () => {
       await logout('my-token');
 
-      expect(mockPost).toHaveBeenCalledWith('/auth/logout', { token: 'my-token' });
+      expect(mockPost).toHaveBeenCalledWith('/auth/logout', { token: 'my-token', noReauth: true });
     });
   });
 

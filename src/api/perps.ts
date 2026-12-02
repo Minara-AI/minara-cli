@@ -1,4 +1,5 @@
 import { get, post } from './client.js';
+import { sanitizeDeep } from '../sanitize.js';
 import type {
   PerpsDepositDto,
   PerpsWithdrawDto,
@@ -215,7 +216,7 @@ export async function getAssetMeta(): Promise<HlAssetInfo[]> {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
     });
-    const json = (await res.json()) as [
+    const json = (sanitizeDeep(await res.json())) as [
       { universe: HlAssetMeta[] },
       { markPx: string; midPx?: string }[],
     ];
@@ -237,17 +238,27 @@ export interface HlOpenOrder {
   side: string;   // 'A' (sell) or 'B' (buy)
   sz: string;
   timestamp: number;
+  // frontendOpenOrders extras — tell a TP/SL protecting a position apart
+  orderType?: string;        // e.g. "Limit", "Stop Market", "Take Profit Limit"
+  reduceOnly?: boolean;
+  isTrigger?: boolean;
+  triggerPx?: string;
+  isPositionTpsl?: boolean;
 }
 
-/** Fetch user's open orders from Hyperliquid. */
+/**
+ * Fetch user's open orders from Hyperliquid. Uses `frontendOpenOrders`
+ * (a superset of `openOrders`) so callers can see order type, reduce-only
+ * and trigger details.
+ */
 export async function getOpenOrders(address: string): Promise<HlOpenOrder[]> {
   try {
     const res = await fetch('https://api.hyperliquid.xyz/info', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'openOrders', user: address }),
+      body: JSON.stringify({ type: 'frontendOpenOrders', user: address }),
     });
-    const data = await res.json();
+    const data = sanitizeDeep(await res.json());
     return Array.isArray(data) ? data as HlOpenOrder[] : [];
   } catch {
     return [];
@@ -281,7 +292,7 @@ export async function getUserFills(address: string, days = 7): Promise<HlFill[]>
         aggregateByTime: true,
       }),
     });
-    const data = await res.json();
+    const data = sanitizeDeep(await res.json());
     return Array.isArray(data) ? data as HlFill[] : [];
   } catch {
     return [];
@@ -303,7 +314,7 @@ export async function getUserLeverage(address: string): Promise<HlLeverageInfo[]
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'clearinghouseState', user: address }),
     });
-    const data = (await res.json()) as {
+    const data = (sanitizeDeep(await res.json())) as {
       assetPositions?: {
         position: {
           coin: string;

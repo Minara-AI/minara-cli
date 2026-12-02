@@ -307,7 +307,7 @@ describe('utils', () => {
 
     it('should reject invalid Solana address', () => {
       const msg = validateAddress('0x123', 'solana');
-      expect(msg).toBe('Invalid Solana address (expected base58, 32–44 chars)');
+      expect(msg).toBe('Invalid Solana address (expected a base58-encoded 32-byte public key)');
     });
 
     it('should accept valid EVM address', () => {

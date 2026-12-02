@@ -26,7 +26,9 @@ export function getCurrentUser(token: string) {
 
 /** Logout */
 export function logout(token: string) {
-  return post<void>('/auth/logout', { token });
+  // An expired session must not trigger the "log in again?" flow: that would
+  // log in and then immediately revoke the new session.
+  return post<void>('/auth/logout', { token, noReauth: true });
 }
 
 /** Get OAuth authorization URL */
