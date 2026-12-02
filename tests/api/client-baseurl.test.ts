@@ -32,11 +32,26 @@ describe('isTrustedBaseUrl', () => {
     'https://api.minara.ai/',
     'https://minara.ai',
     'https://staging-api.minara.ai',
-    'http://localhost:3000',
-    'https://127.0.0.1:8443',
-    'http://[::1]:8080',
   ])('allows %s', (url) => {
     expect(isTrustedBaseUrl(url)).toBe(true);
+  });
+
+  describe('loopback (local development)', () => {
+    const loopback = ['http://localhost:3000', 'https://127.0.0.1:8443', 'http://[::1]:8080'];
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it.each(loopback)('rejects %s unless MINARA_DEV=1', (url) => {
+      vi.stubEnv('MINARA_DEV', '');
+      expect(isTrustedBaseUrl(url)).toBe(false);
+      vi.stubEnv('MINARA_DEV', '1');
+      expect(isTrustedBaseUrl(url)).toBe(true);
+    });
+
+    it('never allows plain http to a remote host, even in dev mode', () => {
+      vi.stubEnv('MINARA_DEV', '1');
+      expect(isTrustedBaseUrl('http://api.minara.ai')).toBe(false);
+      expect(isTrustedBaseUrl('https://evil.example')).toBe(false);
+    });
   });
 
   it.each([

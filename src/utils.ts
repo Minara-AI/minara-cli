@@ -6,7 +6,7 @@ import { select, confirm } from '@inquirer/prompts';
 import type { ApiResponse, Chain } from './types.js';
 import { sanitizeTerminal } from './sanitize.js';
 import { SUPPORTED_CHAINS } from './types.js';
-import { loadConfig } from './config.js';
+import { loadConfig, configLoadErrorMessage } from './config.js';
 
 // ─── Logging helpers ─────────────────────────────────────────────────────────
 
@@ -425,7 +425,7 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
         const chainName = displayChain(t.chain);
         const name = t.name ? ` — ${t.name}` : '';
         const tag = sameSymbol && i === 0 && firstChainUnique ? chalk.green(' (lowest gas)') : '';
-        const addr = t.address ? chalk.yellow(t.address) : chalk.dim('(native token)');
+        const addr = t.address ? chalk.yellow(sanitizeTerminal(t.address)) : chalk.dim('(native token)');
         const mc = chalk.dim(`MC ${formatCompactUsd(t.marketCap)}`);
         return { name: `${sym}${name} ${chalk.cyan(`[${chainName}]`)}${tag}  ${mc}\n    ${addr}`, value: t };
       }),
@@ -477,6 +477,10 @@ export async function requireTransactionConfirmation(
   details?: TransactionDetails,
 ): Promise<void> {
   const config = loadConfig();
+  if (config.loadError) {
+    // Confirmation may be enabled in the damaged file: fail closed
+    throw new Error(configLoadErrorMessage(config.loadError));
+  }
   if (config.confirmBeforeTransaction === false) {
     warn('Transaction confirmation is disabled in config (`minara config` to re-enable).');
     return;
@@ -528,6 +532,89 @@ export async function requireTransactionConfirmation(
 const SOLANA_ADDR_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 const EVM_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
 
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+
+/** Decode a base58 string to bytes, or `null` if it contains non-base58 characters. */
+export function base58Decode(value: string): Uint8Array | null {
+  const bytes: number[] = [];
+  for (const ch of value) {
+    let carry = BASE58_ALPHABET.indexOf(ch);
+    if (carry < 0) return null;
+    for (let i = 0; i < bytes.length; i++) {
+      carry += bytes[i] * 58;
+      bytes[i] = carry & 0xff;
+      carry >>= 8;
+    }
+    while (carry > 0) {
+      bytes.push(carry & 0xff);
+      carry >>= 8;
+    }
+  }
+  // Each leading '1' encodes a leading zero byte
+  for (let i = 0; i < value.length && value[i] === '1'; i++) bytes.push(0);
+  return Uint8Array.from(bytes.reverse());
+}
+
+/**
+ * A Solana address is the base58 encoding of a 32-byte public key. Checking
+ * the decoded length rejects strings that only look like base58 (wrong
+ * length, typos that change the length, pasted fragments). Solana addresses
+ * have no checksum, so some mistyped addresses still decode to 32 bytes: the
+ * full address is always shown in the confirmation for the user to check.
+ */
+export function isSolanaAddress(value: string): boolean {
+  if (!SOLANA_ADDR_RE.test(value)) return false;
+  return base58Decode(value)?.length === 32;
+}
+
+// ed25519: p = 2^255 - 19, d = -121665 / 121666 mod p
+const ED_P = (1n << 255n) - 19n;
+function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
+  let result = 1n;
+  let b = ((base % mod) + mod) % mod;
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % mod;
+    b = (b * b) % mod;
+    e >>= 1n;
+  }
+  return result;
+}
+const ED_D = ((-121665n * modPow(121666n, ED_P - 2n, ED_P)) % ED_P + ED_P) % ED_P;
+
+/**
+ * Whether 32 bytes decode to a point on the ed25519 curve, i.e. could be a
+ * wallet's public key. Program-derived addresses (multisig vaults, program
+ * accounts) are deliberately off the curve, so this is only a hint.
+ */
+export function isOnEd25519Curve(bytes: Uint8Array): boolean {
+  if (bytes.length !== 32) return false;
+  let y = 0n;
+  for (let i = 31; i >= 0; i--) y = (y << 8n) | BigInt(i === 31 ? bytes[i] & 0x7f : bytes[i]);
+  const sign = bytes[31] >> 7;
+  if (y >= ED_P) return false;
+  const y2 = (y * y) % ED_P;
+  const u = (y2 - 1n + ED_P) % ED_P;
+  const v = (ED_D * y2 + 1n) % ED_P;
+  const x2 = (u * modPow(v, ED_P - 2n, ED_P)) % ED_P;
+  if (x2 === 0n) return sign === 0;
+  // x^2 must be a quadratic residue (Euler's criterion)
+  return modPow(x2, (ED_P - 1n) / 2n, ED_P) === 1n;
+}
+
+/**
+ * Non-blocking warning for a recipient that passed {@link validateAddress}
+ * but looks unusual. Returns `undefined` when there is nothing to flag.
+ */
+export function recipientAddressWarning(address: string, chain?: string): string | undefined {
+  const c = chain?.toLowerCase();
+  if (c !== 'solana' && c !== 'sol' && c !== '101') return undefined;
+  const bytes = base58Decode(address.trim());
+  if (!bytes || bytes.length !== 32 || isOnEd25519Curve(bytes)) return undefined;
+  return 'This Solana address is not a wallet public key. It may be a program-derived address '
+    + '(e.g. a multisig vault) or a mistyped / truncated address. Check every character before confirming.';
+}
+
 /**
  * Validate a blockchain address based on the target chain.
  * Returns `true` on success or an error message string on failure.
@@ -538,7 +625,7 @@ export function validateAddress(address: string, chain?: string): true | string 
 
   const c = chain?.toLowerCase();
   if (c === 'solana' || c === 'sol' || c === '101') {
-    if (!SOLANA_ADDR_RE.test(v)) return 'Invalid Solana address (expected base58, 32–44 chars)';
+    if (!isSolanaAddress(v)) return 'Invalid Solana address (expected a base58-encoded 32-byte public key)';
     return true;
   }
   if (c && c !== 'solana') {
@@ -546,7 +633,7 @@ export function validateAddress(address: string, chain?: string): true | string 
     return true;
   }
   // Unknown chain — accept either format
-  if (!SOLANA_ADDR_RE.test(v) && !EVM_ADDR_RE.test(v)) {
+  if (!isSolanaAddress(v) && !EVM_ADDR_RE.test(v)) {
     return 'Invalid address format';
   }
   return true;

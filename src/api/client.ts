@@ -10,20 +10,31 @@ interface RequestOptions {
   query?: Record<string, string | number | undefined>;
   token?: string;
   headers?: Record<string, string>;
+  /** Return a plain 401 instead of prompting to log in again (e.g. logout). */
+  noReauth?: boolean;
 }
 
 // ── Base URL trust check ──────────────────────────────────────────────────
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+/** Loopback API hosts are only honoured when this is set (local development). */
+export const DEV_ENV_FLAG = 'MINARA_DEV';
+
+function devModeEnabled(): boolean {
+  return process.env[DEV_ENV_FLAG] === '1';
+}
+
 /**
  * The CLI sends the session token, email login codes and fund-moving requests
  * to `baseUrl`, so it must point at a Minara-operated host.
  *
- * Allowed: `https://minara.ai` and `https://*.minara.ai`, plus http/https on
- * loopback for local development. Anything else is rejected.
+ * Allowed: `https://minara.ai` and `https://*.minara.ai`. http/https on
+ * loopback is allowed only with `MINARA_DEV=1`, so a development base URL left
+ * in the config cannot hand the token to whatever later listens on that local
+ * port. Anything else is rejected.
  */
-export function isTrustedBaseUrl(raw: unknown): boolean {
+export function isTrustedBaseUrl(raw: unknown, opts: { allowLoopback?: boolean } = {}): boolean {
   if (typeof raw !== 'string') return false;
   let url: URL;
   try {
@@ -33,13 +44,16 @@ export function isTrustedBaseUrl(raw: unknown): boolean {
   }
   if (url.username || url.password) return false;
   const host = url.hostname.toLowerCase();
-  if (LOOPBACK_HOSTS.has(host)) return url.protocol === 'https:' || url.protocol === 'http:';
+  if (LOOPBACK_HOSTS.has(host)) {
+    const allow = opts.allowLoopback ?? devModeEnabled();
+    return allow && (url.protocol === 'https:' || url.protocol === 'http:');
+  }
   return url.protocol === 'https:' && (host === 'minara.ai' || host.endsWith('.minara.ai'));
 }
 
 export const UNTRUSTED_BASE_URL_MESSAGE =
   'Refusing to contact the API: the base URL in ~/.minara/config.json is not a Minara host. ' +
-  'Only https://*.minara.ai (or localhost for development) is allowed. ' +
+  'Only https://*.minara.ai is allowed (localhost only with MINARA_DEV=1 for development). ' +
   'Run `minara config` → "Set base URL" to reset it.';
 
 /**
@@ -110,7 +124,7 @@ async function requestImpl<T>(
     // ── 401 interception ──────────────────────────────────────────────
     // Only trigger when: (1) authenticated request, (2) not already a retry,
     // (3) running in an interactive terminal (not piped / CI).
-    if (res.status === 401 && token && !isRetry) {
+    if (res.status === 401 && token && !isRetry && !opts.noReauth) {
       return handleAuthExpired<T>(path, opts);
     }
 

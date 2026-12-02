@@ -1064,6 +1064,67 @@ describe('perps close / order execution', () => {
     exitSpy.mockRestore();
   });
 
+  const STOP_ORDER = {
+    coin: 'ETH', side: 'A', limitPx: '3000', sz: '0.5', oid: 42, timestamp: 1,
+    orderType: 'Stop Market', reduceOnly: true, isTrigger: true, triggerPx: '3050',
+  };
+
+  it('cancel: uses transaction confirmation and Touch ID, and warns when the order protects a position (M-316)', async () => {
+    vi.mocked(perpsApi.getPerpsAddress).mockResolvedValue('0xAAA');
+    vi.mocked(perpsApi.getOpenOrders).mockResolvedValue([STOP_ORDER] as never);
+    mockSelect.mockImplementationOnce((async (cfg: { choices: { value: unknown }[] }) => cfg.choices[0].value) as never);
+    vi.mocked(perpsApi.cancelOrders).mockResolvedValue({ success: true, data: {} as never });
+    const logs: string[] = [];
+    vi.mocked(console.log).mockImplementation((...a) => { logs.push(a.join(' ')); });
+
+    const cmd = await getCmd('cancel');
+    const utils = await import('../../src/utils.js');
+    const touch = await import('../../src/touchid.js');
+    await cmd.parseAsync([], { from: 'user' });
+
+    expect(logs.join('\n')).toContain('protects an open ETH position');
+    const txConfirm = vi.mocked(utils.requireTransactionConfirmation);
+    expect(txConfirm).toHaveBeenCalledOnce();
+    expect(txConfirm.mock.calls[0][2]?.extra).toContainEqual(['Order type', 'Stop Market · reduce-only · trigger $3,050']);
+    expect(mockConfirm).not.toHaveBeenCalled(); // single confirmation
+    const cancel = vi.mocked(perpsApi.cancelOrders);
+    expect(cancel).toHaveBeenCalledWith('test-token', expect.objectContaining({ cancels: [{ a: 'ETH', o: 42 }] }));
+    expect(vi.mocked(touch.requireTouchId).mock.invocationCallOrder[0]).toBeLessThan(cancel.mock.invocationCallOrder[0]);
+  });
+
+  it('cancel -y skips the confirmation prompt but never Touch ID', async () => {
+    vi.mocked(perpsApi.getPerpsAddress).mockResolvedValue('0xAAA');
+    vi.mocked(perpsApi.getOpenOrders).mockResolvedValue([STOP_ORDER] as never);
+    mockSelect.mockImplementationOnce((async (cfg: { choices: { value: unknown }[] }) => cfg.choices[0].value) as never);
+    vi.mocked(perpsApi.cancelOrders).mockResolvedValue({ success: true, data: {} as never });
+
+    const cmd = await getCmd('cancel');
+    const utils = await import('../../src/utils.js');
+    const touch = await import('../../src/touchid.js');
+    await cmd.parseAsync(['-y'], { from: 'user' });
+
+    expect(vi.mocked(utils.requireTransactionConfirmation)).not.toHaveBeenCalled();
+    expect(vi.mocked(touch.requireTouchId)).toHaveBeenCalledOnce();
+  });
+
+  it('order: a sub-wallet order shows that wallet\'s leverage, not the default wallet\'s', async () => {
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT, WALLET_SUB1] as never });
+    vi.mocked(perpsApi.getUserLeverage).mockImplementation(async (addr: string) => (addr === '0xBBB'
+      ? [{ coin: 'ETH', leverageValue: 3, leverageType: 'isolated' }]
+      : [{ coin: 'ETH', leverageValue: 20, leverageType: 'cross' }]) as never);
+
+    const cmd = await getCmd('order');
+    const utils = await import('../../src/utils.js');
+    await cmd.parseAsync(['-w', 'Bot-1', '-S', 'long', '-s', 'ETH', '-z', '0.1'], { from: 'user' });
+
+    expect(vi.mocked(perpsApi.getUserLeverage)).toHaveBeenCalledWith('0xBBB');
+    expect(vi.mocked(perpsApi.getUserLeverage)).not.toHaveBeenCalledWith('0xAAA');
+    expect(vi.mocked(perpsApi.getPerpsAddress)).not.toHaveBeenCalled();
+    const details = vi.mocked(utils.requireTransactionConfirmation).mock.calls[0][2];
+    expect(details?.extra).toContainEqual(['Leverage', '3x (isolated)']);
+    expect(details?.extra).toContainEqual(['Wallet', 'Bot-1']);
+  });
+
   // Hyperliquid answers status "ok" even when an individual order is rejected
   const hlOrderRes = (statuses: unknown[]) => ({
     success: true, data: { status: 'ok', response: { type: 'order', data: { statuses } } } as never,

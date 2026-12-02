@@ -3,7 +3,7 @@ import { input } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { transfer, getAssets } from '../api/crosschain.js';
 import { requireAuth } from '../config.js';
-import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain, sanitizeTerminal } from '../utils.js';
+import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain, sanitizeTerminal, recipientAddressWarning, warn } from '../utils.js';
 import type { Chain } from '../types.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult } from '../formatters.js';
@@ -88,6 +88,8 @@ export const withdrawCommand = new Command('withdraw')
       message: 'Destination address (your external wallet):',
       validate: (v) => validateAddress(v, chain),
     })).trim();
+    const recipientWarning = recipientAddressWarning(recipient, chain);
+    if (recipientWarning) warn(recipientWarning);
 
     // ── 6. Confirm & Touch ID ──────────────────────────────────────────
     if (!opts.yes) {

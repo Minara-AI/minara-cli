@@ -71,7 +71,7 @@ minara discover trending
 | Command          | Description                                 |
 | ---------------- | ------------------------------------------- |
 | `minara login`   | Login via device code or email              |
-| `minara logout`  | Logout and clear local credentials          |
+| `minara logout`  | Logout: revoke the session, then clear local credentials (`--local` clears them even if the server is unreachable) |
 | `minara account` | View your account info and wallet addresses |
 
 ```bash
@@ -119,6 +119,7 @@ minara swap                        # Interactive: side → token → amount
 minara swap -s buy -t '$BONK' -a 100              # Buy by ticker (chain auto-detected)
 minara swap -s sell -t '$NVDAx' -a all             # Sell entire balance
 minara swap --dry-run              # Simulate without executing
+minara swap -s buy -t '$BONK' -a 100 --max-slippage 15   # Accept a quote with up to 15% slippage tolerance
 
 # Send tokens
 minara send -c solana -t '$SOL' -a 5 --to <address>       # Send SOL on Solana
@@ -326,7 +327,7 @@ Available settings:
 
 | Setting                  | Default | Description                                          |
 | ------------------------ | ------- | ---------------------------------------------------- |
-| Base URL                 | `https://api.minara.ai` | API endpoint — must be `https://*.minara.ai` (or localhost for development) |
+| Base URL                 | `https://api.minara.ai` | API endpoint — must be `https://*.minara.ai` (localhost only with `MINARA_DEV=1` set, for development) |
 | Touch ID                 | Off     | Biometric verification for fund operations (macOS)   |
 | Transaction Confirmation | **On**  | Mandatory second confirmation before fund operations |
 
@@ -355,9 +356,9 @@ The **transaction confirmation** shows chain, token, address, side, amount, and 
 ? Are you sure you want to proceed? (y/N)
 ```
 
-For `swap`, the expected output, fees, slippage and price impact are fetched and shown before this prompt.
+For `swap`, the expected output, fees, slippage and price impact are fetched and shown before this prompt, also with `-y`. The swap request cannot carry a minimum output, so the CLI refuses quotes whose slippage tolerance or price impact is above 10% (raise with `--max-slippage` / `--max-price-impact`). With `-y` it also refuses to swap when no quote can be fetched.
 
-**About `-y` / `--yes`:** on `swap`, `transfer`, `withdraw`, `deposit` (Spot → Perps), `limit-order create`, `perps order`, `perps close`, `perps sweep`, `perps transfer` and `perps leverage`, `-y` skips the transaction confirmation for scripting. `perps deposit`, `perps withdraw`, the `perps ask` quick order and autopilot changes always show it. Touch ID, when enabled, is never skipped. If you disable transaction confirmation via `minara config`, every skipped prompt prints a warning.
+**About `-y` / `--yes`:** on `swap`, `transfer`, `withdraw`, `deposit` (Spot → Perps), `limit-order create`, `limit-order cancel`, `perps order`, `perps close`, `perps cancel`, `perps sweep`, `perps transfer` and `perps leverage`, `-y` skips the transaction confirmation for scripting. `perps deposit`, `perps withdraw`, the `perps ask` quick order and autopilot changes always show it. Touch ID, when enabled, is never skipped. If you disable transaction confirmation via `minara config`, every skipped prompt prints a warning.
 
 ### Touch ID (macOS)
 
@@ -367,9 +368,9 @@ Minara CLI supports macOS Touch ID to protect all fund-related operations. When 
 minara config                     # Select "Touch ID" to enable / disable
 ```
 
-**Protected operations:** `withdraw`, `send` / `transfer`, `swap`, `receive` / `deposit` (Spot→Perps transfer), `perps deposit`, `perps withdraw`, `perps order`, `perps close`, `perps sweep`, `perps transfer`, `perps leverage`, `perps autopilot` (enable / update / create), `limit-order create`
+**Protected operations:** `withdraw`, `send` / `transfer`, `swap`, `receive` / `deposit` (Spot→Perps transfer), `perps deposit`, `perps withdraw`, `perps order`, `perps close`, `perps cancel`, `perps sweep`, `perps transfer`, `perps leverage`, `perps autopilot` (enable / update / create), `limit-order create`, `limit-order cancel`. Cancelling counts because an order may be the stop-loss or take-profit protecting a position. `perps cancel` warns when it is.
 
-> **Note:** Touch ID requires macOS with Touch ID hardware. The `--yes` flag does **not** bypass Touch ID. If Touch ID is enabled in your config but the current machine cannot use it (e.g. Linux), fund operations are cancelled instead of silently skipping the check. While Touch ID is on, turning off Touch ID or transaction confirmation in `minara config` also requires Touch ID verification.
+> **Note:** Touch ID requires macOS with Touch ID hardware. The `--yes` flag does **not** bypass Touch ID. If Touch ID is enabled in your config but the current machine cannot use it (e.g. Linux), fund operations are cancelled instead of silently skipping the check. The same applies when `~/.minara/config.json` is damaged (for example truncated): fund operations are refused until it is fixed or rewritten with `minara config`. Config and credential files are written atomically. While Touch ID is on, turning off Touch ID or transaction confirmation in `minara config` also requires Touch ID verification.
 
 ## Supported Chains
 
@@ -397,7 +398,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 395 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 425 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests
@@ -410,8 +411,9 @@ npm run test:coverage   # With v8 coverage report
 - **Transaction Confirmation** — Mandatory second confirmation before all fund operations, showing full token details and contract addresses (default: enabled, configurable)
 - **Touch ID** — Optional biometric protection for all fund operations (macOS only). A native Swift helper binary is compiled on first use and cached in `~/.minara/`
 - **Token Verification** — Token ticker, name, and full contract address are always displayed before any transaction to prevent wrong-token mistakes. `$TICKER` lookups require an exact symbol match. When you have already chosen a chain (or passed `--chain`), only tokens on that chain are offered. If several tokens share a symbol, the picker shows each one's full contract address and market cap, lists the highest market cap first, and warns about same-chain lookalikes. Third-party token names are length-capped and stripped of control characters
-- **Trusted API host only** — requests (including the session token and email login codes) are only sent to `https://*.minara.ai` or localhost; any other configured base URL is refused
-- **Safe terminal output** — every API response (including Hyperliquid market data) is stripped of terminal control sequences, C1 controls and bidi override characters as it arrives. Chat output is cleaned the same way as it streams. Third-party metadata cannot rewrite or spoof confirmation screens
+- **Trusted API host only** — requests (including the session token and email login codes) are only sent to `https://*.minara.ai` (localhost only when `MINARA_DEV=1` is set); any other configured base URL is refused
+- **Safe terminal output** — every API response (including Hyperliquid market data) is stripped of terminal control sequences, C1 controls, bidi override characters and invisible characters (zero-width, soft hyphen, BOM, Unicode tags…) as it arrives. Chat output is cleaned the same way as it streams. Third-party metadata cannot rewrite or spoof confirmation screens
+- **Recipient checks** — withdraw / send addresses are validated for the chain. A Solana address must decode to a 32-byte key, and one that is not a wallet public key (off the ed25519 curve) gets a warning, because Solana addresses have no checksum
 - **Re-login safety** — after an expired session, the original request is only retried if you sign back in to the same account
 - Credentials are stored in `~/.minara/credentials.json` with `0600` file permissions (re-applied on every write)
 - The `~/.minara/` directory is kept at `0700` permissions

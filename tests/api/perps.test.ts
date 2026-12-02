@@ -310,7 +310,7 @@ describe('Hyperliquid API', () => {
     expect(result).toEqual([{ name: 'ETH', maxLeverage: 50, szDecimals: 4, markPx: 2500 }]);
   });
 
-  it('getOpenOrders should POST to Hyperliquid info with openOrders and user', async () => {
+  it('getOpenOrders should POST to Hyperliquid info with frontendOpenOrders and user', async () => {
     mockFetch.mockResolvedValueOnce({
       json: vi.fn().mockResolvedValue([
         { coin: 'ETH', limitPx: '2500', oid: 1, side: 'B', sz: '0.1', timestamp: 1700000000 },
@@ -320,7 +320,7 @@ describe('Hyperliquid API', () => {
     expect(mockFetch).toHaveBeenCalledWith('https://api.hyperliquid.xyz/info', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'openOrders', user: '0xUserAddr' }),
+      body: JSON.stringify({ type: 'frontendOpenOrders', user: '0xUserAddr' }),
     });
     expect(result).toHaveLength(1);
     expect(result[0].coin).toBe('ETH');

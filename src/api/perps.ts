@@ -238,15 +238,25 @@ export interface HlOpenOrder {
   side: string;   // 'A' (sell) or 'B' (buy)
   sz: string;
   timestamp: number;
+  // frontendOpenOrders extras — tell a TP/SL protecting a position apart
+  orderType?: string;        // e.g. "Limit", "Stop Market", "Take Profit Limit"
+  reduceOnly?: boolean;
+  isTrigger?: boolean;
+  triggerPx?: string;
+  isPositionTpsl?: boolean;
 }
 
-/** Fetch user's open orders from Hyperliquid. */
+/**
+ * Fetch user's open orders from Hyperliquid. Uses `frontendOpenOrders`
+ * (a superset of `openOrders`) so callers can see order type, reduce-only
+ * and trigger details.
+ */
 export async function getOpenOrders(address: string): Promise<HlOpenOrder[]> {
   try {
     const res = await fetch('https://api.hyperliquid.xyz/info', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'openOrders', user: address }),
+      body: JSON.stringify({ type: 'frontendOpenOrders', user: address }),
     });
     const data = sanitizeDeep(await res.json());
     return Array.isArray(data) ? data as HlOpenOrder[] : [];

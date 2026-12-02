@@ -1,5 +1,5 @@
 import { Command } from 'commander';
-import { input, select, confirm, number as numberPrompt } from '@inquirer/prompts';
+import { input, select, number as numberPrompt } from '@inquirer/prompts';
 import chalk from 'chalk';
 import * as loApi from '../api/limitorder.js';
 import { requireAuth } from '../config.js';
@@ -149,27 +149,46 @@ const cancelCmd = new Command('cancel')
   .action(wrapAction(async (idArg?: string, opts?: { yes?: boolean }) => {
     const creds = requireAuth();
 
+    // Fetch the list either way so the confirmation shows what is cancelled
+    const listSpin = spinner('Fetching orders…');
+    const listRes = await loApi.listLimitOrders(creds.accessToken);
+    listSpin.stop();
+    const orders = Array.isArray(listRes.data) ? listRes.data : [];
+
     let id = idArg;
     if (!id) {
-      const spin = spinner('Fetching orders…');
-      const listRes = await loApi.listLimitOrders(creds.accessToken);
-      spin.stop();
-      const orders = listRes.data;
-      if (!orders || orders.length === 0) { info('No orders to cancel.'); return; }
-
+      if (orders.length === 0) { info('No orders to cancel.'); return; }
       id = await select({
         message: 'Select order to cancel:',
         choices: orders.map((o) => ({
-          name: `[${o.id.slice(0, 12)}…] ${o.side ?? ''} @ $${o.targetPrice ?? '?'}  status=${o.status ?? '?'}`,
+          name: `[${sanitizeTerminal(o.id).slice(0, 12)}…] ${sanitizeTerminal(o.side ?? '')} @ $${sanitizeTerminal(o.targetPrice ?? '?')}  status=${sanitizeTerminal(o.status ?? '?')}`,
           value: o.id,
         })),
       });
     }
+    const order = orders.find((o) => o.id === id);
 
+    // A limit order may be a user's stop-loss / take-profit: cancelling it
+    // gets the same confirmation and Touch ID as creating one.
     if (!opts?.yes) {
-      const ok = await confirm({ message: `Cancel order ${id}?`, default: false });
-      if (!ok) return;
+      const extra: [string, string][] = [['Order ID', sanitizeTerminal(id)]];
+      if (order) {
+        extra.push(['Trigger', `price ${sanitizeTerminal(order.priceCondition)} $${sanitizeTerminal(order.targetPrice)}`]);
+        if (order.targetTokenCA) extra.push(['Token', sanitizeTerminal(order.targetTokenCA)]);
+        if (order.status) extra.push(['Status', sanitizeTerminal(order.status)]);
+      }
+      await requireTransactionConfirmation(
+        `Cancel limit order ${sanitizeTerminal(id)}`,
+        undefined,
+        {
+          chain: order?.chain,
+          side: order ? `cancel ${sanitizeTerminal(order.side)}` : 'cancel',
+          amount: order?.amount ? sanitizeTerminal(order.amount) : undefined,
+          extra,
+        },
+      );
     }
+    await requireTouchId();
 
     const spin = spinner('Cancelling…');
     const res = await loApi.cancelLimitOrder(creds.accessToken, id!);

@@ -37,6 +37,21 @@ function walletText(w: PerpSubAccount): string {
   return `${sanitizeTerminal(w.name ?? 'Unnamed')}${w.isDefault ? ' (default)' : ''}`;
 }
 
+/** "Stop Market · reduce-only · trigger $95,000" for open orders that carry these details. */
+function describeOpenOrder(o: Record<string, unknown>): string {
+  const parts: string[] = [];
+  if (o.orderType) parts.push(sanitizeTerminal(o.orderType));
+  if (o.reduceOnly === true) parts.push('reduce-only');
+  if (o.isTrigger === true && Number(o.triggerPx) > 0) parts.push(`trigger $${Number(o.triggerPx).toLocaleString()}`);
+  if (o.isPositionTpsl === true) parts.push('position TP/SL');
+  return parts.join(' · ');
+}
+
+/** Reduce-only and TP/SL trigger orders protect an open position. */
+function protectsPosition(o: Record<string, unknown>): boolean {
+  return o.reduceOnly === true || o.isTrigger === true || o.isPositionTpsl === true;
+}
+
 /** First rejection message Hyperliquid returned for an order, if any. */
 function orderRejection(data: unknown): string | undefined {
   const rejected = extractOrderStatuses(data)?.find((s) => s.kind === 'error');
@@ -655,7 +670,9 @@ const orderCmd = new Command('order')
     info('Building a Hyperliquid perps order…');
 
     const dataSpin = spinner('Fetching market data…');
-    const address = await perpsApi.getPerpsAddress(creds.accessToken);
+    // Leverage is per wallet: read it from the wallet this order goes to. A
+    // sub-wallet must never show the default wallet's leverage.
+    const address = walletId ? (wallet.address ?? null) : await perpsApi.getPerpsAddress(creds.accessToken);
     const [assets, leverages] = await Promise.all([
       perpsApi.getAssetMeta(),
       address ? perpsApi.getUserLeverage(address) : Promise.resolve([]),
@@ -712,9 +729,11 @@ const orderCmd = new Command('order')
 
     const currentLev = leverageMap.get(asset.toUpperCase());
     if (currentLev) {
-      info(`Current leverage: ${currentLev.value}x (${currentLev.type})`);
+      info(`Current leverage on ${getSubAccountLabel(wallet)}: ${currentLev.value}x (${currentLev.type})`);
+    } else if (!address) {
+      warn(`Could not read the leverage of ${getSubAccountLabel(wallet)}.`);
     } else {
-      info(`No leverage set for ${asset} — use 'minara perps leverage' to configure`);
+      info(`No leverage set for ${asset} on ${getSubAccountLabel(wallet)} — use 'minara perps leverage' to configure`);
     }
 
     // ── Order Type ───────────────────────────────────────────────────────
@@ -854,10 +873,11 @@ const orderCmd = new Command('order')
 
     const priceLabel = orderType === 'market' ? `Market (~$${marketPx ?? limitPx})` : `$${limitPx}`;
 
-    const levLabel = currentLev ? `${currentLev.value}x (${currentLev.type})` : '—';
+    const levLabel = currentLev ? `${currentLev.value}x (${currentLev.type})` : (address ? '—' : 'unknown');
 
     console.log('');
     console.log(chalk.bold('Order Preview:'));
+    console.log(`  Wallet       : ${getSubAccountLabel(wallet)}`);
     console.log(`  Asset        : ${chalk.bold(order.a)}`);
     console.log(`  Side         : ${formatOrderSide(order.b ? 'buy' : 'sell')}`);
     console.log(`  Leverage     : ${chalk.cyan(levLabel)}`);
@@ -870,7 +890,11 @@ const orderCmd = new Command('order')
     console.log('');
 
     if (!opts.yes) {
-      await requireTransactionConfirmation(`Perps ${order.b ? 'LONG' : 'SHORT'} ${order.a} · size ${order.s} @ ${priceLabel}`);
+      await requireTransactionConfirmation(`Perps ${order.b ? 'LONG' : 'SHORT'} ${order.a} · size ${order.s} @ ${priceLabel}`, undefined, {
+        side: order.b ? 'buy' : 'sell',
+        amount: `${order.s} ${order.a} (~${fmt(notional)})`,
+        extra: [['Wallet', walletText(wallet)], ['Leverage', levLabel]],
+      });
     }
     await requireTouchId();
 
@@ -925,21 +949,39 @@ const cancelCmd = new Command('cancel')
       choices: openOrders.map((o) => {
         const side = o.side === 'B' ? chalk.green('BUY') : chalk.red('SELL');
         const px = `$${Number(o.limitPx ?? 0).toLocaleString()}`;
+        const kind = describeOpenOrder(o);
         return {
-          name: `${chalk.bold(String(o.coin ?? '').padEnd(6))} ${side}  ${o.sz} @ ${chalk.yellow(px)}  ${chalk.dim(`oid:${o.oid}`)}`,
+          name: `${chalk.bold(sanitizeTerminal(o.coin ?? '').padEnd(6))} ${side}  ${sanitizeTerminal(o.sz)} @ ${chalk.yellow(px)}`
+            + `${kind ? `  ${chalk.cyan(kind)}` : ''}  ${chalk.dim(`oid:${sanitizeTerminal(o.oid)}`)}`,
           value: o,
         };
       }),
     });
 
-    if (!opts.yes) {
-      const sideLabel = selected.side === 'B' ? 'BUY' : 'SELL';
-      const ok = await confirm({
-        message: `Cancel ${sideLabel} ${selected.coin} ${selected.sz} @ $${Number(selected.limitPx ?? 0).toLocaleString()}?`,
-        default: false,
-      });
-      if (!ok) return;
+    // Cancelling can leave a position without its stop-loss / take-profit,
+    // so it goes through the same confirmation and Touch ID as placing orders.
+    const sideLabel = selected.side === 'B' ? 'BUY' : 'SELL';
+    const coin = sanitizeTerminal(selected.coin ?? '');
+    const kind = describeOpenOrder(selected);
+    if (protectsPosition(selected)) {
+      warn(`This ${kind || 'order'} protects an open ${coin} position. Cancelling it leaves the position without it.`);
     }
+    if (!opts.yes) {
+      await requireTransactionConfirmation(
+        `Cancel ${sideLabel} ${coin} ${sanitizeTerminal(selected.sz)} @ $${Number(selected.limitPx ?? 0).toLocaleString()}`,
+        undefined,
+        {
+          side: `cancel ${sideLabel.toLowerCase()}`,
+          amount: `${sanitizeTerminal(selected.sz)} ${coin}`,
+          extra: [
+            ['Wallet', walletText(wallet)],
+            ...(kind ? [['Order type', kind] as [string, string]] : []),
+            ['Order ID', sanitizeTerminal(selected.oid)],
+          ],
+        },
+      );
+    }
+    await requireTouchId();
 
     const cancelSpin = spinner('Cancelling…');
     const res = await perpsApi.cancelOrders(creds.accessToken, {

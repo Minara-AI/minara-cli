@@ -26,6 +26,10 @@ export const configCommand = new Command('config')
   .description('View or update CLI configuration')
   .action(wrapAction(async () => {
     const config = loadConfig();
+    if (config.loadError) {
+      warn(`Your config could not be read (${sanitizeTerminal(config.loadError)}).`);
+      warn('Fund operations are blocked until it is fixed. Saving any setting below rewrites the file with defaults plus your change.');
+    }
 
     const confirmTx = config.confirmBeforeTransaction !== false;
     const action = await select({
@@ -62,7 +66,7 @@ export const configCommand = new Command('config')
           default: isTrustedBaseUrl(config.baseUrl) ? config.baseUrl : DEFAULT_BASE_URL,
           validate: (v) => isTrustedBaseUrl(v)
             ? true
-            : 'Base URL must be https://minara.ai or https://*.minara.ai (http/https on localhost allowed for development)',
+            : 'Base URL must be https://minara.ai or https://*.minara.ai (localhost needs MINARA_DEV=1 for development)',
         });
         saveConfig({ baseUrl: url });
         success(`Base URL set to ${url}`);

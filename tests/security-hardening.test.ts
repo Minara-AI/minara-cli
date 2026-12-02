@@ -15,10 +15,11 @@ vi.mock('@inquirer/prompts', () => ({
   input: vi.fn(),
 }));
 
-const configState: { confirmBeforeTransaction?: boolean; touchId?: boolean } = {};
+const configState: { confirmBeforeTransaction?: boolean; touchId?: boolean; loadError?: string } = {};
 vi.mock('../src/config.js', () => ({
   loadConfig: () => ({ baseUrl: 'https://api.minara.ai', ...configState }),
   getMinaraDir: () => '/tmp/minara-test',
+  configLoadErrorMessage: (e: string) => `Your Minara config is damaged (${e}). Fund operations are blocked.`,
 }));
 
 const platformState = { value: 'linux' as NodeJS.Platform };
@@ -43,6 +44,11 @@ import {
   assertTokenOnChain,
   formatTokenLabel,
   requireTransactionConfirmation,
+  base58Decode,
+  isSolanaAddress,
+  isOnEd25519Curve,
+  recipientAddressWarning,
+  validateAddress,
 } from '../src/utils.js';
 
 const ESC = '\u001b';
@@ -52,6 +58,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   configState.confirmBeforeTransaction = undefined;
   configState.touchId = undefined;
+  configState.loadError = undefined;
   platformState.value = 'linux';
 });
 
@@ -79,6 +86,20 @@ describe('sanitizeTerminal', () => {
 
   it('keeps \\n in multiline mode but drops carriage returns and backspaces', () => {
     expect(sanitizeTerminal('line1\r\nline2\rX\u0008', { multiline: true })).toBe('line1\nline2\nX');
+  });
+
+  it('removes invisible characters that make two strings look identical (M-332)', () => {
+    // zero-width space / non-joiner / joiner, word joiner, BOM, soft hyphen
+    expect(sanitizeTerminal('Dez\u200bX\u200c\u200d\u2060\ufeff\u00adB')).toBe('DezXB');
+    // combining grapheme joiner, Hangul filler, variation selector, interlinear annotation
+    expect(sanitizeTerminal('a\u034fb\u3164c\ufe0fd\ufff9e')).toBe('abcde');
+    // Unicode tag characters ("ASCII smuggling") and supplementary variation selectors
+    expect(sanitizeTerminal('ok\u{e0049}\u{e0067}\u{e006e}\u{e0101}!')).toBe('ok!');
+  });
+
+  it('treats Unicode line / paragraph separators and NEL as line breaks', () => {
+    expect(sanitizeTerminal('BONK\u2028Address : 0xEvil\u2029x\u0085y')).toBe('BONK Address : 0xEvil x y');
+    expect(sanitizeTerminal('a\u2028b', { multiline: true })).toBe('a\nb');
   });
 
   it('leaves ordinary text and unicode untouched', () => {
@@ -119,6 +140,13 @@ describe('formatTokenLabel', () => {
 // ─── Transaction confirmation output ─────────────────────────────────────
 
 describe('requireTransactionConfirmation', () => {
+  it('refuses when config.json is damaged, even if confirmation looks disabled (M-353)', async () => {
+    configState.loadError = 'Unexpected end of JSON input';
+    configState.confirmBeforeTransaction = false;
+    await expect(requireTransactionConfirmation('Test')).rejects.toThrow(/config is damaged/);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
   it('warns visibly when confirmation is disabled in config', async () => {
     configState.confirmBeforeTransaction = false;
     const logs: string[] = [];
@@ -221,6 +249,16 @@ describe('requireTouchId', () => {
     await expect(requireTouchId()).resolves.toBeUndefined();
   });
 
+  it('fails closed when config.json is damaged: Touch ID may have been on (M-353)', async () => {
+    configState.loadError = 'Unexpected end of JSON input';
+    const errors: string[] = [];
+    vi.mocked(console.error).mockImplementation((...a) => { errors.push(a.join(' ')); });
+    const { requireTouchId } = await import('../src/touchid.js');
+    await expect(requireTouchId()).rejects.toThrow('exit');
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errors.join('\n')).toContain('config is damaged');
+  });
+
   it('cancels the operation when enabled on a non-macOS platform', async () => {
     configState.touchId = true;
     platformState.value = 'linux';
@@ -234,5 +272,38 @@ describe('sanitizeDeep multiline option', () => {
   it('keeps \\n in values when multiline, but keys stay single-line', () => {
     expect(sanitizeDeep({ 'a\nb': 'x\r\ny\u001b[2K' }, { multiline: true })).toEqual({ 'a b': 'x\ny' });
     expect(sanitizeDeep({ k: 'x\ny' })).toEqual({ k: 'x y' });
+  });
+});
+
+describe('Solana recipient checks (M-351)', () => {
+  const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+
+  it('base58Decode', () => {
+    expect(base58Decode('11111111111111111111111111111111')).toEqual(new Uint8Array(32));
+    expect(base58Decode(USDC_MINT)?.length).toBe(32);
+    expect(base58Decode('0OIl')).toBeNull(); // not in the base58 alphabet
+    expect(Array.from(base58Decode('5Q')!)).toEqual([0xff]);
+  });
+
+  it('accepts only strings that decode to a 32-byte key', () => {
+    expect(isSolanaAddress(USDC_MINT)).toBe(true);
+    expect(isSolanaAddress('So11111111111111111111111111111111111111112')).toBe(true);
+    expect(isSolanaAddress(USDC_MINT.slice(0, 40))).toBe(false);          // truncated: 30 bytes
+    expect(isSolanaAddress(USDC_MINT + 'v')).toBe(false);                 // too long: 33 bytes
+    expect(isSolanaAddress('HelloWorldThisIsNotAKeyButLooksBase58xx')).toBe(false);
+    expect(validateAddress(USDC_MINT.slice(0, 40), 'solana')).toMatch(/32-byte public key/);
+  });
+
+  it('isOnEd25519Curve tells wallet keys from off-curve values', () => {
+    expect(isOnEd25519Curve(base58Decode(USDC_MINT)!)).toBe(true);
+    expect(isOnEd25519Curve(base58Decode('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1z')!)).toBe(false);
+    expect(isOnEd25519Curve(new Uint8Array(31))).toBe(false);
+  });
+
+  it('warns (without blocking) about an off-curve Solana recipient', () => {
+    expect(recipientAddressWarning(USDC_MINT, 'solana')).toBeUndefined();
+    expect(recipientAddressWarning('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1z', 'solana')).toMatch(/not a wallet public key/);
+    expect(validateAddress('EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1z', 'solana')).toBe(true);
+    expect(recipientAddressWarning('0x' + '1'.repeat(40), 'base')).toBeUndefined();
   });
 });
