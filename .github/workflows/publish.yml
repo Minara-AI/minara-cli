@@ -10,9 +10,11 @@ permissions: {}
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # Protected environment: add required reviewers under
-    # Settings → Environments → npm-publish so a release can't publish on its own.
-    environment: npm-publish
+    # NPM_TOKEN is an environment secret of "release", which only v* tags may
+    # deploy to, and only admins may create tags. A workflow pushed on a
+    # branch cannot read it. Optionally add required reviewers to the
+    # environment so a release also needs an explicit approval to publish.
+    environment: release
     permissions:
       contents: read
       id-token: write   # npm trusted publishing (OIDC) and provenance
@@ -64,7 +66,7 @@ jobs:
 
       - name: Publish to NPM
         # Uses OIDC trusted publishing once it is configured on npmjs.com
-        # (Minara-AI / minara-cli / publish.yml / environment npm-publish);
+        # (Minara-AI / minara-cli / publish.yml / environment release);
         # until then npm falls back to NPM_TOKEN. --provenance links the
         # published tarball to this workflow run.
         run: npm publish --provenance --access public
