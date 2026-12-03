@@ -227,10 +227,23 @@ describe('parseChainOption / assertTokenOnChain', () => {
     expect(() => assertTokenOnChain({ symbol: 'X', address: '0xabc' }, 'base')).not.toThrow();
   });
 
-  it('skips EVM native-token placeholders, which are chain-agnostic', () => {
+  it('accepts an EVM native placeholder when it is that chain\'s native token', () => {
     expect(() => assertTokenOnChain(
       { symbol: 'ETH', address: '0x0000000000000000000000000000000000000000', chain: 'ethereum' }, 'base',
     )).not.toThrow();
+    expect(() => assertTokenOnChain(
+      { symbol: 'POL', address: '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', chain: 'polygon' }, 'polygon',
+    )).not.toThrow();
+  });
+
+  it('rejects another chain\'s native placeholder that would execute as a different coin (M-365)', () => {
+    // $POL shown, but on Base the placeholder spends ETH
+    expect(() => assertTokenOnChain(
+      { symbol: 'POL', address: '0x0000000000000000000000000000000000000000', chain: 'polygon' }, 'base',
+    )).toThrow(/would execute as the native token of Base \(\$ETH\), not \$POL/);
+    expect(() => assertTokenOnChain(
+      { symbol: 'ETH', address: '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', chain: 'ethereum' }, 'solana',
+    )).toThrow(/native token of Solana/);
   });
 });
 

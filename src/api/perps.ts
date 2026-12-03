@@ -183,7 +183,7 @@ export function sweepFunds(token: string, dto: SweepFundsDto) {
 // ── Price Analysis (Ask Long/Short) ──────────────────────────────────────
 
 export function priceAnalysis(token: string, dto: { symbol: string; startTime?: number; endTime?: number; interval?: string; positionUSD?: number; leverage?: number }) {
-  return post<Record<string, unknown>>('/tokens/price-analysis', { token, body: dto });
+  return post<Record<string, unknown>>('/tokens/price-analysis', { token, body: dto, replayable: true });
 }
 
 /** Get perps wallet address from user profile */

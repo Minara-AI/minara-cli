@@ -12,6 +12,26 @@ interface RequestOptions {
   headers?: Record<string, string>;
   /** Return a plain 401 instead of prompting to log in again (e.g. logout). */
   noReauth?: boolean;
+  /**
+   * Safe to send again automatically after a re-login: the request has no
+   * side effects. Defaults to true for GET and false for everything else.
+   */
+  replayable?: boolean;
+}
+
+/**
+ * Tokens superseded by a re-login in this process, for the same account.
+ * Commands read the token once at start; later requests of the same command
+ * use the renewed token instead of hitting 401 and prompting again. These
+ * requests are sent for the first time after the re-login (and after any
+ * confirmation that follows it), so this is not a replay.
+ */
+const renewedTokens = new Map<string, string>();
+
+function currentToken(token: string | undefined): string | undefined {
+  let t = token;
+  for (let i = 0; t && renewedTokens.has(t) && i < 5; i++) t = renewedTokens.get(t);
+  return t;
 }
 
 // ── Base URL trust check ──────────────────────────────────────────────────
@@ -92,7 +112,8 @@ async function requestImpl<T>(
   opts: RequestOptions,
   isRetry: boolean,
 ): Promise<ApiResponse<T>> {
-  const { method = 'GET', body, query, token, headers: extraHeaders } = opts;
+  const { method = 'GET', body, query, headers: extraHeaders } = opts;
+  const token = currentToken(opts.token);
 
   let url: string;
   try {
@@ -195,11 +216,20 @@ async function handleAuthExpired<T>(
   try {
     // Dynamic import — only loaded when needed, avoids circular deps
     const { attemptReAuth } = await import('../auth-refresh.js');
-    const newToken = await attemptReAuth();
+    // Only reads are replayed. The rejected request was not executed, and a
+    // write (trade, transfer, order, account change) must go back through the
+    // command's confirmation with current quotes instead of being re-sent.
+    const outcome = await attemptReAuth({ replayable: opts.replayable ?? (opts.method ?? 'GET') === 'GET' });
 
-    if (newToken) {
+    if (outcome.kind !== 'failed' && outcome.token && opts.token) {
+      renewedTokens.set(opts.token, outcome.token); // same account confirmed
+    }
+    if (outcome.kind === 'retry') {
       // Retry the original request with the new token (isRetry = true)
-      return requestImpl<T>(path, { ...opts, token: newToken }, true);
+      return requestImpl<T>(path, { ...opts, token: outcome.token }, true);
+    }
+    if (outcome.kind === 'renewed') {
+      return { success: false, error: { code: 401, message: outcome.message } };
     }
   } catch (err) {
     // Module load failure or unexpected error — log for debugging, fall through

@@ -398,7 +398,7 @@ minara --help
 
 ## Testing
 
-Test suite built with [Vitest](https://vitest.dev/) — 425 tests covering unit, API, command integration, and formatter layers.
+Test suite built with [Vitest](https://vitest.dev/) — 438 tests covering unit, API, command integration, and formatter layers.
 
 ```bash
 npm test                # Run all tests
@@ -413,8 +413,9 @@ npm run test:coverage   # With v8 coverage report
 - **Token Verification** — Token ticker, name, and full contract address are always displayed before any transaction to prevent wrong-token mistakes. `$TICKER` lookups require an exact symbol match. When you have already chosen a chain (or passed `--chain`), only tokens on that chain are offered. If several tokens share a symbol, the picker shows each one's full contract address and market cap, lists the highest market cap first, and warns about same-chain lookalikes. Third-party token names are length-capped and stripped of control characters
 - **Trusted API host only** — requests (including the session token and email login codes) are only sent to `https://*.minara.ai` (localhost only when `MINARA_DEV=1` is set); any other configured base URL is refused
 - **Safe terminal output** — every API response (including Hyperliquid market data) is stripped of terminal control sequences, C1 controls, bidi override characters and invisible characters (zero-width, soft hyphen, BOM, Unicode tags…) as it arrives. Chat output is cleaned the same way as it streams. Third-party metadata cannot rewrite or spoof confirmation screens
+- **Native tokens per chain** — the native-token placeholder `0x0…0` / `0xE…E` always means the native coin of the selected chain. Lookup only offers it under that coin's symbol (for example `$ETH` on Base, never `$POL` on Base), and never on Solana
 - **Recipient checks** — withdraw / send addresses are validated for the chain. A Solana address must decode to a 32-byte key, and one that is not a wallet public key (off the ed25519 curve) gets a warning, because Solana addresses have no checksum
-- **Re-login safety** — after an expired session, the original request is only retried if you sign back in to the same account
+- **Re-login safety** — after an expired session the CLI offers to sign in again. Only read-only requests are then retried automatically, and only when the new session provably belongs to the same account. A trade, transfer, order or account change is never re-sent: run the command again to review and confirm it with current prices
 - Credentials are stored in `~/.minara/credentials.json` with `0600` file permissions (re-applied on every write)
 - The `~/.minara/` directory is kept at `0700` permissions
 - Tokens are never logged or printed to the console

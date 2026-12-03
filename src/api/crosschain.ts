@@ -35,6 +35,7 @@ export function swaps(token: string, swapList: CrossChainSwapDto[]) {
 /** Simulate swaps (dry-run) */
 export function swapsSimulate(token: string, swapList: CrossChainSwapDto[]) {
   return post<CrossChainSwapsSimulateItem[]>('/v1/tx/cross-chain/swaps-simulate', {
+    replayable: true, // quote only, no side effects
     token,
     body: { swaps: swapList },
   });
@@ -47,7 +48,7 @@ export function transfer(token: string, dto: CrossChainTransferDto) {
 
 /** Get activities */
 export function getActivities(token: string, dto: CrossChainActivitiesDto) {
-  return post<Record<string, unknown>[]>('/v1/tx/cross-chain/activities', { token, body: dto });
+  return post<Record<string, unknown>[]>('/v1/tx/cross-chain/activities', { token, body: dto, replayable: true });
 }
 
 /** Get PnL history */
@@ -57,5 +58,5 @@ export function getPnlHistory(token: string, type: string) {
 
 /** Check transaction statuses */
 export function getStatuses(token: string, transactionIds: string[]) {
-  return post<TransactionResult[]>('/v1/tx/cross-chain/statuses', { token, body: { transactionIds } });
+  return post<TransactionResult[]>('/v1/tx/cross-chain/statuses', { token, body: { transactionIds }, replayable: true });
 }

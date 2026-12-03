@@ -280,7 +280,7 @@ describe('autopilot API', () => {
     const dto = { symbol: 'ETH', startTime: 1700000000000 };
     await perps.priceAnalysis('tk', dto);
     expect(mockPost).toHaveBeenCalledWith('/tokens/price-analysis', {
-      token: 'tk', body: dto,
+      token: 'tk', body: dto, replayable: true,
     });
   });
 });

@@ -66,6 +66,7 @@ describe('crosschain API', () => {
       await swapsSimulate('tk', list);
 
       expect(mockPost).toHaveBeenCalledWith('/v1/tx/cross-chain/swaps-simulate', {
+        replayable: true,
         token: 'tk',
         body: { swaps: list },
       });
@@ -95,6 +96,7 @@ describe('crosschain API', () => {
       await getActivities('tk', dto);
 
       expect(mockPost).toHaveBeenCalledWith('/v1/tx/cross-chain/activities', {
+        replayable: true,
         token: 'tk',
         body: dto,
       });
@@ -117,6 +119,7 @@ describe('crosschain API', () => {
       await getStatuses('tk', ['tx1', 'tx2']);
 
       expect(mockPost).toHaveBeenCalledWith('/v1/tx/cross-chain/statuses', {
+        replayable: true,
         token: 'tk',
         body: { transactionIds: ['tx1', 'tx2'] },
       });
