@@ -13,18 +13,52 @@ import chalk from 'chalk';
 import { loadCredentials, saveCredentials } from './config.js';
 import { sendEmailCode, verifyEmailCode } from './api/auth.js';
 
+/** What happened after a 401, and whether the original request may be sent again. */
+export type ReAuthOutcome =
+  /** Same account confirmed and the request is a read: replay it with this token. */
+  | { kind: 'retry'; token: string }
+  /**
+   * Signed in again (credentials saved) but the request must NOT be replayed.
+   * `token` is set only when the new session is the same account.
+   */
+  | { kind: 'renewed'; message: string; token?: string }
+  /** Declined, cancelled or failed: nothing changed. */
+  | { kind: 'failed' };
+
 /**
- * Attempt to re-authenticate interactively.
- *
- * The caller replays the original request with the returned token, so the new
- * session must belong to the same account as the expired one. If the user
- * signs in as a different account the new credentials are saved but `null`
- * is returned, and the pending request is not replayed.
- *
- * @returns The new access token on success, or `null` on failure / user decline /
- *          account change.
+ * Whether the new session provably belongs to the account of the expired one.
+ * Fails closed: compares user IDs when both are known, otherwise the emails
+ * the server returned; with nothing to compare, the answer is "no" (M-366).
  */
-export async function attemptReAuth(): Promise<string | null> {
+function provablySameAccount(
+  old: { userId?: string; email?: string } | null | undefined,
+  next: { id?: string; email?: string },
+): boolean {
+  if (old?.userId && next.id) return String(old.userId) === String(next.id);
+  if (old?.email && next.email) return old.email.toLowerCase() === next.email.toLowerCase();
+  return false;
+}
+
+/** The identities are known on both sides and differ. */
+function provablyDifferentAccount(
+  old: { userId?: string; email?: string } | null | undefined,
+  next: { id?: string; email?: string },
+): boolean {
+  if (old?.userId && next.id && String(old.userId) !== String(next.id)) return true;
+  return !!old?.email && !!next.email && old.email.toLowerCase() !== next.email.toLowerCase();
+}
+
+/**
+ * Attempt to re-authenticate interactively after a 401.
+ *
+ * The original request was rejected by the server, so nothing was executed.
+ * It is only sent again automatically when it is a read (`replayable`) and the
+ * new session provably belongs to the same account. A write — a swap,
+ * transfer, order, cancellation, account change — is never replayed: the
+ * user re-runs the command and goes through its confirmation again with
+ * current quotes and prices (M-366).
+ */
+export async function attemptReAuth(opts: { replayable?: boolean } = {}): Promise<ReAuthOutcome> {
   try {
     console.log('');
     console.log(
@@ -40,7 +74,7 @@ export async function attemptReAuth(): Promise<string | null> {
 
     if (!wantReLogin) {
       console.log(chalk.dim('Run `minara login` to manually refresh your session.'));
-      return null;
+      return { kind: 'failed' };
     }
     // ── Determine email ─────────────────────────────────────────────────
     const creds = loadCredentials();
@@ -63,7 +97,7 @@ export async function attemptReAuth(): Promise<string | null> {
         chalk.red('✖'),
         `Failed to send code: ${codeRes.error?.message ?? 'Unknown error'}`,
       );
-      return null;
+      return { kind: 'failed' };
     }
 
     console.log(chalk.green('✔'), `Verification code sent to ${chalk.cyan(email)}`);
@@ -87,7 +121,7 @@ export async function attemptReAuth(): Promise<string | null> {
         chalk.red('✖'),
         `Verification failed: ${verifyRes.error?.message ?? 'Invalid code'}`,
       );
-      return null;
+      return { kind: 'failed' };
     }
 
     const user = verifyRes.data;
@@ -95,7 +129,7 @@ export async function attemptReAuth(): Promise<string | null> {
 
     if (!newToken) {
       console.error(chalk.red('✖'), 'No access token in response.');
-      return null;
+      return { kind: 'failed' };
     }
 
     const newEmail = user.email ?? email;
@@ -108,23 +142,36 @@ export async function attemptReAuth(): Promise<string | null> {
       displayName: user.displayName,
     });
 
-    // ── Only replay the original request for the same account ───────────
-    const userChanged = creds?.userId !== undefined && user.id !== undefined && creds.userId !== user.id;
-    const emailChanged = !!creds?.email && !!newEmail && creds.email.toLowerCase() !== newEmail.toLowerCase();
-    if (userChanged || emailChanged) {
-      console.log(
-        chalk.yellow('⚠'),
-        chalk.yellow(`Signed in as a different account (${newEmail}). The pending request was NOT retried.`),
-      );
-      console.log(chalk.dim('Run the command again if you want to perform it with this account.'));
+    // ── Decide whether the original request may be sent again ───────────
+    // Only the server's answer counts as the new identity, not the email
+    // typed or remembered locally.
+    const next = { id: user.id, email: user.email };
+    if (provablyDifferentAccount(creds, next)) {
+      const message = `Signed in as a different account (${newEmail}). The pending request was NOT retried. `
+        + 'Run the command again if you want to perform it with this account.';
+      console.log(chalk.yellow('⚠'), chalk.yellow(message));
       console.log('');
-      return null;
+      return { kind: 'renewed', message };
+    }
+    if (!provablySameAccount(creds, next)) {
+      const message = 'Signed in again, but the new session could not be matched to the expired one, '
+        + 'so the pending request was NOT retried. Run the command again.';
+      console.log(chalk.yellow('⚠'), chalk.yellow(message));
+      console.log('');
+      return { kind: 'renewed', message };
+    }
+    if (!opts.replayable) {
+      const message = 'Signed in again. The pending request changes your account (e.g. a trade, transfer or order), '
+        + 'so it was NOT sent automatically. Run the command again to review and confirm it with current prices.';
+      console.log(chalk.green('✔'), message);
+      console.log('');
+      return { kind: 'renewed', message, token: newToken };
     }
 
     console.log(chalk.green('✔'), 'Re-login successful! Retrying your request…');
     console.log('');
 
-    return newToken;
+    return { kind: 'retry', token: newToken };
   } catch (err) {
     // Handle Ctrl+C or closed prompt
     if (err instanceof Error && (err.message.includes('closed') || err.message.includes('aborted'))) {
@@ -135,6 +182,6 @@ export async function attemptReAuth(): Promise<string | null> {
         `Re-login error: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
-    return null;
+    return { kind: 'failed' };
   }
 }

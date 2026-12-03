@@ -212,16 +212,55 @@ export function parseChainOption(raw: string): Chain {
   return chain;
 }
 
-// Chain-agnostic placeholders used for EVM native tokens
+// Placeholders for "the native token of the chain the request is sent on"
 const EVM_NATIVE_PLACEHOLDER_RE = /^0x(0{40}|e{40})$/i;
+
+export function isEvmNativePlaceholder(address?: string | null): boolean {
+  return !!address && EVM_NATIVE_PLACEHOLDER_RE.test(address);
+}
+
+/** Native token symbol(s) per chain. */
+export const NATIVE_SYMBOLS: Partial<Record<Chain, readonly string[]>> = {
+  ethereum: ['ETH'], base: ['ETH'], arbitrum: ['ETH'], optimism: ['ETH'],
+  blast: ['ETH'], manta: ['ETH'], mode: ['ETH'],
+  polygon: ['POL', 'MATIC'], polymarket: ['POL', 'MATIC'],
+  avalanche: ['AVAX'], bsc: ['BNB'], berachain: ['BERA'], sonic: ['S'],
+  conflux: ['CFX'], merlin: ['BTC'], monad: ['MON'], xlayer: ['OKB'],
+  solana: ['SOL'],
+};
+
+/**
+ * Whether an EVM native placeholder entry (0x0…0 / 0xE…E) may be used on
+ * `chain`. The placeholder always executes as the native token of the chain
+ * the request is sent on, so the entry is only accepted when its symbol is
+ * that native token — ETH listed on Ethereum may be used on Base, but $POL
+ * must never be shown for a request that would spend ETH on Base (M-365).
+ * Without a symbol, only an entry listed on that same chain is trusted.
+ * EVM placeholders are never valid on Solana.
+ */
+export function placeholderFitsChain(token: { symbol?: string | null; chain?: string | null }, chain: Chain): boolean {
+  if (chain === 'solana') return false;
+  const sym = token.symbol?.trim().toUpperCase();
+  if (sym) return (NATIVE_SYMBOLS[chain] ?? []).includes(sym);
+  return normalizeChain(token.chain ?? undefined) === chain;
+}
 
 /**
  * Throw if the token's own chain is known and differs from the chain the
  * request will be sent on (e.g. `--chain ethereum` with a Base-only token).
- * EVM native-token placeholders (0x0…0 / 0xE…E) are chain-agnostic and skipped.
+ * An EVM native placeholder (0x0…0 / 0xE…E) is accepted only when it stands
+ * for the native token of that chain (see {@link placeholderFitsChain}).
  */
 export function assertTokenOnChain(token: TokenDisplayInfo, chain: Chain): void {
-  if (EVM_NATIVE_PLACEHOLDER_RE.test(token.address)) return;
+  if (isEvmNativePlaceholder(token.address)) {
+    if (placeholderFitsChain(token, chain)) return;
+    const label = token.symbol ? `$${sanitizeTerminal(token.symbol)}` : 'This native-token placeholder';
+    const natives = (NATIVE_SYMBOLS[chain] ?? []).map((n) => `$${n}`).join(' / ') || 'its own native token';
+    throw new Error(
+      `${label} (${sanitizeTerminal(token.address)}) would execute as the native token of ${displayChain(chain)} `
+      + `(${natives}), not ${label}. Pick the token on the intended chain or change --chain.`,
+    );
+  }
   const tokenChain = normalizeChain(token.chain);
   if (tokenChain && tokenChain !== chain) {
     const label = token.symbol ? `$${sanitizeTerminal(token.symbol)}` : sanitizeTerminal(token.address);
@@ -294,8 +333,10 @@ export interface LookupTokenOptions {
  * - Otherwise the raw input is sent to the search API and may match by
  *   address, ticker, or name. A single result is only accepted silently when
  *   its address or symbol matches the input exactly.
- * - When `opts.chain` is given, candidates on other chains are dropped
- *   (EVM native placeholders 0x0…0 / 0xE…E are chain-agnostic and kept).
+ * - When `opts.chain` is given, candidates on other chains are dropped. An
+ *   EVM native placeholder (0x0…0 / 0xE…E) is kept only when its symbol is
+ *   that chain's native token, and is then shown on that chain; typing the
+ *   placeholder itself resolves to the chain's native token directly.
  *
  * When several candidates remain the user is prompted to pick one. Choices
  * show the full contract address and market cap, sorted by chain gas cost
@@ -308,6 +349,25 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
   const keyword = isTicker ? trimmed.slice(1) : trimmed;
   const kw = keyword.toLowerCase();
   const wantChain = opts.chain;
+
+  // An explicit native placeholder (0x0…0 / 0xE…E) with a known chain means
+  // "the native token of that chain": resolve it directly instead of picking
+  // another chain's native entry from the search results (M-365).
+  if (!isTicker && wantChain && isEvmNativePlaceholder(keyword)) {
+    if (wantChain === 'solana') {
+      throw new Error(
+        `${sanitizeTerminal(keyword)} is an EVM native-token placeholder and is not valid on Solana. `
+        + `Use $SOL or ${resolveNativeAddress('solana')}.`,
+      );
+    }
+    const native = NATIVE_SYMBOLS[wantChain]?.[0];
+    return {
+      symbol: native,
+      name: `${displayChain(wantChain)} native token`,
+      address: keyword,
+      chain: wantChain,
+    };
+  }
 
   const spin = spinner('Looking up token…');
   try {
@@ -330,9 +390,11 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
       name: t.name === undefined || t.name === null ? t.name : cleanTokenText(t.name, TOKEN_NAME_MAX),
     }));
 
+    // A native placeholder executes on the requested chain: show and rank it there
+    const chainOf = (t: typeof tokens[number]) =>
+      (wantChain && isEvmNativePlaceholder(t.address) ? wantChain : t.chain);
     const toInfo = (t: typeof tokens[number]): TokenDisplayInfo => {
-      const placeholder = !!t.address && EVM_NATIVE_PLACEHOLDER_RE.test(t.address);
-      const chain = placeholder && wantChain ? wantChain : t.chain;
+      const chain = chainOf(t);
       return {
         symbol: t.symbol,
         name: t.name ?? displayChain(chain),
@@ -340,10 +402,12 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
         chain,
       };
     };
-    const onWantedChain = (t: typeof tokens[number]) =>
-      !wantChain
-      || normalizeChain(t.chain) === wantChain
-      || (!!t.address && EVM_NATIVE_PLACEHOLDER_RE.test(t.address));
+    const onWantedChain = (t: typeof tokens[number]) => {
+      if (!wantChain) return true;
+      // Another chain's native placeholder only fits when it is the same coin
+      if (isEvmNativePlaceholder(t.address)) return placeholderFitsChain(t, wantChain);
+      return normalizeChain(t.chain) === wantChain;
+    };
     const chainList = (list: typeof tokens) =>
       [...new Set(list.map((t) => displayChain(t.chain)).filter(Boolean))].join(', ');
 
@@ -398,11 +462,11 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
       return Number.isFinite(v) ? v : -1;
     };
     const sorted = [...tokens].sort(
-      (a, b) => chainGasRank(a.chain) - chainGasRank(b.chain) || mcap(b) - mcap(a),
+      (a, b) => chainGasRank(chainOf(a)) - chainGasRank(chainOf(b)) || mcap(b) - mcap(a),
     );
     const perChain = new Map<string, number>();
     for (const t of sorted) {
-      const c = normalizeChain(t.chain) ?? String(t.chain ?? '');
+      const c = normalizeChain(chainOf(t)) ?? String(chainOf(t) ?? '');
       perChain.set(c, (perChain.get(c) ?? 0) + 1);
     }
     const crowded = [...perChain.entries()].filter(([, n]) => n > 1);
@@ -417,12 +481,12 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
       warn(`${n} different tokens use this symbol on ${displayChain(c)} — check the full contract address and market cap.`);
     }
 
-    const firstChainUnique = (perChain.get(normalizeChain(sorted[0].chain) ?? String(sorted[0].chain ?? '')) ?? 0) === 1;
+    const firstChainUnique = (perChain.get(normalizeChain(chainOf(sorted[0])) ?? String(chainOf(sorted[0]) ?? '')) ?? 0) === 1;
     const selected = await select<typeof sorted[number]>({
       message: sameSymbol ? 'Select token (check the contract address):' : 'Select the correct token:',
       choices: sorted.map((t, i) => {
         const sym = t.symbol ? chalk.bold('$' + t.symbol) : '?';
-        const chainName = displayChain(t.chain);
+        const chainName = displayChain(chainOf(t));
         const name = t.name ? ` — ${t.name}` : '';
         const tag = sameSymbol && i === 0 && firstChainUnique ? chalk.green(' (lowest gas)') : '';
         const addr = t.address ? chalk.yellow(sanitizeTerminal(t.address)) : chalk.dim('(native token)');

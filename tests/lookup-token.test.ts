@@ -95,6 +95,59 @@ describe('lookupToken — chain filter', () => {
       .rejects.toThrow(/not found on Ethereum \(found on: Solana\)/);
   });
 
+  const ZERO = '0x0000000000000000000000000000000000000000';
+  const EEEE = '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee';
+
+  it('drops another chain\'s native placeholder that is not this chain\'s coin (M-365)', async () => {
+    mockSearch.mockResolvedValue({
+      success: true,
+      data: [{ symbol: 'POL', name: 'Polygon Ecosystem Token', address: ZERO, chain: 'polygon' }],
+    });
+    // Before: accepted as "$POL on Base", executed as ETH
+    await expect(lookupToken('$POL', { chain: 'base' })).rejects.toThrow(/not found on Base \(found on: Polygon\)/);
+  });
+
+  it('never accepts EVM native placeholders on Solana (M-365)', async () => {
+    mockSearch.mockResolvedValue({
+      success: true,
+      data: [{ symbol: 'ETH', name: 'Ether', address: EEEE, chain: 'ethereum' }],
+    });
+    await expect(lookupToken('$ETH', { chain: 'solana' })).rejects.toThrow(/not found on Solana/);
+  });
+
+  it('offers the real token, not a foreign native entry, when a chain has a token with that symbol (M-365)', async () => {
+    const realBaseS = { symbol: 'S', name: 'Real S on Base', address: '0x3333333333333333333333333333333333333333', chain: 'base', marketCap: 1_000_000 };
+    mockSearch.mockResolvedValue({
+      success: true,
+      data: [{ symbol: 'S', name: 'Sonic', address: ZERO, chain: 'sonic', marketCap: 9_000_000_000 }, realBaseS],
+    });
+    const t = await lookupToken('$S', { chain: 'base' });
+    expect(t).toMatchObject({ address: realBaseS.address, chain: 'base' });
+    expect(mockSelect).not.toHaveBeenCalled();
+  });
+
+  it('shows a fitting native entry on the requested chain in the picker', async () => {
+    mockSearch.mockResolvedValue({
+      success: true,
+      data: [
+        { symbol: 'ETH', name: 'Ether', address: ZERO, chain: 'ethereum', marketCap: 400_000_000_000 },
+        { symbol: 'ETH', name: 'Fake ETH', address: '0x4444444444444444444444444444444444444444', chain: 'base', marketCap: 1_000 },
+      ],
+    });
+    mockSelect.mockImplementationOnce((async (cfg: { choices: Choice[] }) => cfg.choices[0].value) as never);
+    await lookupToken('$ETH', { chain: 'base' });
+    const native = choicesOf().find((c) => c.name.includes(ZERO))!;
+    expect(native.name).toContain('[Base]');
+    expect(native.name).not.toContain('[Ethereum]');
+  });
+
+  it('resolves a typed native placeholder to the chain\'s own native token without searching', async () => {
+    const t = await lookupToken(ZERO, { chain: 'polygon' });
+    expect(t).toEqual({ symbol: 'POL', name: 'Polygon native token', address: ZERO, chain: 'polygon' });
+    expect(mockSearch).not.toHaveBeenCalled();
+    await expect(lookupToken(EEEE, { chain: 'solana' })).rejects.toThrow(/not valid on Solana/);
+  });
+
   it('keeps chain-agnostic EVM native placeholders and reports the requested chain', async () => {
     mockSearch.mockResolvedValue({
       success: true,

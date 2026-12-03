@@ -41,189 +41,148 @@ beforeEach(() => {
 });
 
 describe('attemptReAuth', () => {
-  // ── User declines re-login ────────────────────────────────────────────
+  /** Walk through a successful email-code login returning `user`. */
+  function loginAs(saved: Record<string, string>, user: Record<string, string>) {
+    mockConfirm.mockResolvedValueOnce(true);
+    mockLoadCredentials.mockReturnValue({ accessToken: 'old', ...saved });
+    mockSendEmailCode.mockResolvedValue({ success: true });
+    if (!saved.email) mockInput.mockResolvedValueOnce(user.email ?? 'typed@test.com');
+    mockInput.mockResolvedValueOnce('123456');
+    mockVerifyEmailCode.mockResolvedValue({ success: true, data: user as never });
+  }
 
-  it('should return null when user declines re-login', async () => {
+  it('fails when the user declines re-login', async () => {
     mockConfirm.mockResolvedValueOnce(false);
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
-
-    expect(result).toBeNull();
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'failed' });
     expect(mockSendEmailCode).not.toHaveBeenCalled();
   });
 
-  // ── Full successful re-auth flow ──────────────────────────────────────
-
-  it('should return new token on successful re-auth (email from saved creds)', async () => {
-    mockConfirm.mockResolvedValueOnce(true); // yes, re-login
-    mockLoadCredentials.mockReturnValue({ accessToken: 'old', email: 'saved@test.com' });
-    mockSendEmailCode.mockResolvedValue({ success: true });
-    mockInput.mockResolvedValueOnce('123456'); // verification code
-    mockVerifyEmailCode.mockResolvedValue({
-      success: true,
-      data: {
-        id: 'u1',
-        access_token: 'new-fresh-token',
-        email: 'saved@test.com',
-        displayName: 'TestUser',
-      },
-    });
+  it('retries a read when the same user id signs in again', async () => {
+    loginAs({ userId: 'u1', email: 'saved@test.com' }, { id: 'u1', access_token: 'new-fresh-token', email: 'saved@test.com', displayName: 'TestUser' });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'retry', token: 'new-fresh-token' });
 
-    expect(result).toBe('new-fresh-token');
-
-    // Should have saved new credentials
     expect(mockSaveCredentials).toHaveBeenCalledWith({
       accessToken: 'new-fresh-token',
       userId: 'u1',
       email: 'saved@test.com',
       displayName: 'TestUser',
     });
-
-    // Should have used saved email
-    expect(mockSendEmailCode).toHaveBeenCalledWith({
-      email: 'saved@test.com',
-      platform: 'web',
-    });
+    expect(mockSendEmailCode).toHaveBeenCalledWith({ email: 'saved@test.com', platform: 'web' });
   });
 
-  // ── Email not in saved creds → prompt user ──────────────────────────
-
-  it('should prompt for email when not in saved credentials', async () => {
-    mockConfirm.mockResolvedValueOnce(true);
-    mockLoadCredentials.mockReturnValue({ accessToken: 'old' }); // no email
-    mockInput
-      .mockResolvedValueOnce('manual@test.com') // email prompt
-      .mockResolvedValueOnce('654321');          // code prompt
-    mockSendEmailCode.mockResolvedValue({ success: true });
-    mockVerifyEmailCode.mockResolvedValue({
-      success: true,
-      data: { id: 'u2', access_token: 'manual-token' },
-    });
+  it('never replays a write, even for the same account (M-366)', async () => {
+    loginAs({ userId: 'u1', email: 'me@test.com' }, { id: 'u1', access_token: 'fresh', email: 'me@test.com' });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
+    const outcome = await attemptReAuth({ replayable: false });
 
-    expect(result).toBe('manual-token');
-    expect(mockSendEmailCode).toHaveBeenCalledWith({
-      email: 'manual@test.com',
-      platform: 'web',
-    });
+    expect(outcome.kind).toBe('renewed');
+    expect(outcome).toMatchObject({ token: 'fresh' }); // same account: later requests may use it
+    expect((outcome as { message: string }).message).toMatch(/NOT sent automatically.*run the command again/i);
   });
 
-  // ── Account changed during re-login → do not replay ──────────────────
-
-  it('should return null (no retry) when re-login yields a different user id', async () => {
-    mockConfirm.mockResolvedValueOnce(true);
-    mockLoadCredentials.mockReturnValue({ accessToken: 'old', userId: 'u-original', email: 'me@test.com' });
-    mockSendEmailCode.mockResolvedValue({ success: true });
-    mockInput.mockResolvedValueOnce('123456');
-    mockVerifyEmailCode.mockResolvedValue({
-      success: true,
-      data: { id: 'u-other', access_token: 'other-token', email: 'me@test.com' },
-    });
+  it('defaults to treating the request as a write', async () => {
+    loginAs({ userId: 'u1' }, { id: 'u1', access_token: 'fresh', email: 'me@test.com' });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
+    expect((await attemptReAuth()).kind).toBe('renewed');
+  });
 
-    expect(result).toBeNull();
-    // New session is still saved — the user did authenticate
+  it('fails closed when the old credentials carry no identity (M-366)', async () => {
+    loginAs({}, { id: 'u2', access_token: 'manual-token', email: 'typed@test.com' });
+
+    const { attemptReAuth } = await import('../src/auth-refresh.js');
+    const outcome = await attemptReAuth({ replayable: true });
+
+    expect(outcome.kind).toBe('renewed');
+    expect(outcome).not.toHaveProperty('token');
+    expect((outcome as { message: string }).message).toMatch(/could not be matched/);
+    expect(mockSendEmailCode).toHaveBeenCalledWith({ email: 'typed@test.com', platform: 'web' });
+    // the user did authenticate, so the new session is kept
+    expect(mockSaveCredentials).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'manual-token' }));
+  });
+
+  it('fails closed when the server returns no identity (M-366)', async () => {
+    loginAs({ userId: 'u1', email: 'me@test.com' }, { access_token: 'fresh' });
+
+    const { attemptReAuth } = await import('../src/auth-refresh.js');
+    const outcome = await attemptReAuth({ replayable: true });
+    expect(outcome.kind).toBe('renewed');
+    expect(outcome).not.toHaveProperty('token');
+  });
+
+  it('uses the server-returned email, not the remembered one, when user ids are missing', async () => {
+    loginAs({ email: 'me@test.com' }, { access_token: 'fresh', email: 'ME@test.com' });
+
+    const { attemptReAuth } = await import('../src/auth-refresh.js');
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'retry', token: 'fresh' });
+  });
+
+  it('does not replay when a different user id signs in', async () => {
+    loginAs({ userId: 'u-original', email: 'me@test.com' }, { id: 'u-other', access_token: 'other-token', email: 'me@test.com' });
+
+    const { attemptReAuth } = await import('../src/auth-refresh.js');
+    const outcome = await attemptReAuth({ replayable: true });
+
+    expect(outcome.kind).toBe('renewed');
+    expect(outcome).not.toHaveProperty('token');
+    expect((outcome as { message: string }).message).toMatch(/different account/);
     expect(mockSaveCredentials).toHaveBeenCalledWith(expect.objectContaining({ accessToken: 'other-token', userId: 'u-other' }));
   });
 
-  it('should return null (no retry) when re-login yields a different email', async () => {
-    mockConfirm.mockResolvedValueOnce(true);
-    mockLoadCredentials.mockReturnValue({ accessToken: 'old', email: 'me@test.com' });
-    mockSendEmailCode.mockResolvedValue({ success: true });
-    mockInput.mockResolvedValueOnce('123456');
-    mockVerifyEmailCode.mockResolvedValue({
-      success: true,
-      data: { id: 'u9', access_token: 'other-token', email: 'someone-else@test.com' },
-    });
+  it('does not replay when a different email signs in', async () => {
+    loginAs({ email: 'me@test.com' }, { id: 'u9', access_token: 'other-token', email: 'someone-else@test.com' });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    expect(await attemptReAuth()).toBeNull();
+    const outcome = await attemptReAuth({ replayable: true });
+    expect(outcome.kind).toBe('renewed');
+    expect((outcome as { message: string }).message).toMatch(/different account/);
   });
 
-  it('should treat email case differences as the same account', async () => {
-    mockConfirm.mockResolvedValueOnce(true);
-    mockLoadCredentials.mockReturnValue({ accessToken: 'old', userId: 'u1', email: 'Me@Test.com' });
-    mockSendEmailCode.mockResolvedValue({ success: true });
-    mockInput.mockResolvedValueOnce('123456');
-    mockVerifyEmailCode.mockResolvedValue({
-      success: true,
-      data: { id: 'u1', access_token: 'fresh', email: 'me@test.com' },
-    });
+  it('treats email case differences as the same account', async () => {
+    loginAs({ userId: 'u1', email: 'Me@Test.com' }, { id: 'u1', access_token: 'fresh', email: 'me@test.com' });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    expect(await attemptReAuth()).toBe('fresh');
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'retry', token: 'fresh' });
   });
 
-  // ── sendEmailCode fails ───────────────────────────────────────────────
-
-  it('should return null when sending email code fails', async () => {
+  it('fails when sending the email code fails', async () => {
     mockConfirm.mockResolvedValueOnce(true);
     mockLoadCredentials.mockReturnValue({ accessToken: 'old', email: 'user@test.com' });
-    mockSendEmailCode.mockResolvedValue({
-      success: false,
-      error: { code: 429, message: 'Rate limited' },
-    });
+    mockSendEmailCode.mockResolvedValue({ success: false, error: { code: 429, message: 'Rate limited' } });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
-
-    expect(result).toBeNull();
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'failed' });
     expect(mockVerifyEmailCode).not.toHaveBeenCalled();
   });
 
-  // ── verifyEmailCode fails ─────────────────────────────────────────────
-
-  it('should return null when verification fails', async () => {
+  it('fails when verification fails', async () => {
     mockConfirm.mockResolvedValueOnce(true);
     mockLoadCredentials.mockReturnValue({ accessToken: 'old', email: 'user@test.com' });
     mockSendEmailCode.mockResolvedValue({ success: true });
     mockInput.mockResolvedValueOnce('wrong-code');
-    mockVerifyEmailCode.mockResolvedValue({
-      success: false,
-      error: { code: 400, message: 'Invalid code' },
-    });
+    mockVerifyEmailCode.mockResolvedValue({ success: false, error: { code: 400, message: 'Invalid code' } });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
-
-    expect(result).toBeNull();
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'failed' });
     expect(mockSaveCredentials).not.toHaveBeenCalled();
   });
 
-  // ── No access_token in verify response ──────────────────────────────
-
-  it('should return null when no access_token in response', async () => {
-    mockConfirm.mockResolvedValueOnce(true);
-    mockLoadCredentials.mockReturnValue({ accessToken: 'old', email: 'user@test.com' });
-    mockSendEmailCode.mockResolvedValue({ success: true });
-    mockInput.mockResolvedValueOnce('123456');
-    mockVerifyEmailCode.mockResolvedValue({
-      success: true,
-      data: { id: 'u1' }, // no access_token field
-    });
+  it('fails when the response has no access_token', async () => {
+    loginAs({ userId: 'u1', email: 'user@test.com' }, { id: 'u1' });
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
-
-    expect(result).toBeNull();
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'failed' });
   });
 
-  // ── User cancels prompt (Ctrl+C) ─────────────────────────────────────
-
-  it('should handle prompt cancellation gracefully', async () => {
+  it('handles prompt cancellation gracefully', async () => {
     mockConfirm.mockRejectedValueOnce(new Error('Prompt was closed'));
 
     const { attemptReAuth } = await import('../src/auth-refresh.js');
-    const result = await attemptReAuth();
-
-    expect(result).toBeNull();
+    expect(await attemptReAuth({ replayable: true })).toEqual({ kind: 'failed' });
   });
 });

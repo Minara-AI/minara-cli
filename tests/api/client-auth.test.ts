@@ -80,110 +80,118 @@ describe('client 401 auto-reauth', () => {
 
   // ── 401 with token in TTY → triggers re-auth ────────────────────────
 
-  it('should trigger re-auth and retry on 401 in TTY mode', async () => {
-    Object.defineProperty(process.stdin, 'isTTY', {
-      value: true,
-      writable: true,
-      configurable: true,
-    });
+  function tty() {
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, writable: true, configurable: true });
+  }
 
-    // First call: 401 (expired token)
-    // Second call (retry): 200 (new token works)
+  it('should re-auth and retry a GET (read) on 401 in TTY mode', async () => {
+    tty();
     mockFetch
       .mockResolvedValueOnce(jsonResponse({ message: 'Token expired' }, 401))
       .mockResolvedValueOnce(jsonResponse({ data: { id: 1, name: 'success' } }));
-
-    mockAttemptReAuth.mockResolvedValue('fresh-new-token');
+    mockAttemptReAuth.mockResolvedValue({ kind: 'retry', token: 'fresh-new-token' });
 
     const res = await get<{ id: number; name: string }>('/me', { token: 'old-expired-token' });
 
-    // Should have succeeded on retry
     expect(res.success).toBe(true);
     expect(res.data).toEqual({ id: 1, name: 'success' });
-
-    // attemptReAuth was called
-    expect(mockAttemptReAuth).toHaveBeenCalledOnce();
-
-    // Second fetch call should use the new token
+    expect(mockAttemptReAuth).toHaveBeenCalledWith({ replayable: true });
     expect(mockFetch).toHaveBeenCalledTimes(2);
-    const retryInit = mockFetch.mock.calls[1][1] as RequestInit;
-    const retryHeaders = retryInit.headers as Record<string, string>;
+    const retryHeaders = (mockFetch.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
     expect(retryHeaders['Authorization']).toBe('Bearer fresh-new-token');
   });
 
-  // ── User declines re-auth → returns 401 error ────────────────────────
-
   it('should return 401 error when user declines re-auth', async () => {
-    Object.defineProperty(process.stdin, 'isTTY', {
-      value: true,
-      writable: true,
-      configurable: true,
-    });
-
+    tty();
     mockFetch.mockResolvedValue(jsonResponse({ message: 'Token expired' }, 401));
-    mockAttemptReAuth.mockResolvedValue(null); // user declined
+    mockAttemptReAuth.mockResolvedValue({ kind: 'failed' });
 
     const res = await get('/protected', { token: 'expired-token' });
 
     expect(res.success).toBe(false);
     expect(res.error?.code).toBe(401);
-    expect(mockAttemptReAuth).toHaveBeenCalledOnce();
+    expect(res.error?.message).toMatch(/minara login/);
     expect(mockFetch).toHaveBeenCalledTimes(1); // no retry
   });
 
-  // ── Re-auth succeeds but retry also fails → no infinite loop ────────
-
   it('should not trigger re-auth again if retry also returns 401', async () => {
-    Object.defineProperty(process.stdin, 'isTTY', {
-      value: true,
-      writable: true,
-      configurable: true,
-    });
-
-    // Both calls return 401
+    tty();
     mockFetch
       .mockResolvedValueOnce(jsonResponse({ message: 'Token expired' }, 401))
       .mockResolvedValueOnce(jsonResponse({ message: 'Still unauthorized' }, 401));
-
-    mockAttemptReAuth.mockResolvedValue('supposedly-new-token');
+    mockAttemptReAuth.mockResolvedValue({ kind: 'retry', token: 'supposedly-new-token' });
 
     const res = await get('/protected', { token: 'bad-token' });
 
-    // Should return the retry's 401 error (not loop)
     expect(res.success).toBe(false);
     expect(res.error?.code).toBe(401);
-
-    // Re-auth only called ONCE
     expect(mockAttemptReAuth).toHaveBeenCalledOnce();
-    // Fetch called exactly twice: original + retry
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
-  // ── POST with body retries correctly ────────────────────────────────
+  // ── M-366: writes are never replayed ────────────────────────────────
 
-  it('should preserve request body when retrying after re-auth', async () => {
-    Object.defineProperty(process.stdin, 'isTTY', {
-      value: true,
-      writable: true,
-      configurable: true,
-    });
+  it('never replays a write (POST) after re-login: the user must re-run and re-confirm', async () => {
+    tty();
+    mockFetch.mockResolvedValueOnce(jsonResponse({ message: 'Token expired' }, 401));
+    mockAttemptReAuth.mockResolvedValue({ kind: 'renewed', message: 'Signed in again. Run the command again.', token: 'fresh-w' });
 
+    const res = await post('/v1/tx/cross-chain/swaps', { token: 'old-w', body: { amount: 100 } });
+
+    expect(mockAttemptReAuth).toHaveBeenCalledWith({ replayable: false });
+    expect(res.success).toBe(false);
+    expect(res.error).toEqual({ code: 401, message: 'Signed in again. Run the command again.' });
+    expect(mockFetch).toHaveBeenCalledTimes(1); // the swap was never sent again
+  });
+
+  it('replays a read-only POST marked replayable, keeping its body', async () => {
+    tty();
     mockFetch
       .mockResolvedValueOnce(jsonResponse({}, 401))
       .mockResolvedValueOnce(jsonResponse({ data: { ok: true } }));
+    mockAttemptReAuth.mockResolvedValue({ kind: 'retry', token: 'new-token-r' });
 
-    mockAttemptReAuth.mockResolvedValue('new-token');
-
-    const res = await post('/api/action', {
-      token: 'old-token',
-      body: { amount: 100, chain: 'solana' },
+    const res = await post('/v1/tx/cross-chain/swaps-simulate', {
+      token: 'old-token-r', body: { amount: 100, chain: 'solana' }, replayable: true,
     });
 
+    expect(mockAttemptReAuth).toHaveBeenCalledWith({ replayable: true });
     expect(res.success).toBe(true);
-
-    // Verify the retry preserved the POST body
     const retryInit = mockFetch.mock.calls[1][1] as RequestInit;
     expect(retryInit.method).toBe('POST');
     expect(retryInit.body).toBe(JSON.stringify({ amount: 100, chain: 'solana' }));
+  });
+
+  it('after a same-account re-login, later requests of the command use the new token without prompting again', async () => {
+    tty();
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({}, 401))                    // quote with the expired token
+      .mockResolvedValueOnce(jsonResponse({ data: { quote: 1 } }))     // quote retried with the new token
+      .mockResolvedValueOnce(jsonResponse({ data: { txId: 'tx' } }));  // swap, sent once, after confirmation
+    mockAttemptReAuth.mockResolvedValue({ kind: 'retry', token: 'renewed-s' });
+
+    await post('/v1/tx/cross-chain/swaps-simulate', { token: 'expired-s', replayable: true });
+    const swap = await post('/v1/tx/cross-chain/swaps', { token: 'expired-s', body: { amount: 1 } });
+
+    expect(swap.success).toBe(true);
+    expect(mockAttemptReAuth).toHaveBeenCalledOnce();
+    const swapHeaders = (mockFetch.mock.calls[2][1] as RequestInit).headers as Record<string, string>;
+    expect(swapHeaders['Authorization']).toBe('Bearer renewed-s');
+  });
+
+  it('does not carry a token over to later requests when the account could not be confirmed', async () => {
+    tty();
+    mockFetch
+      .mockResolvedValueOnce(jsonResponse({}, 401))
+      .mockResolvedValueOnce(jsonResponse({}, 401));
+    mockAttemptReAuth
+      .mockResolvedValueOnce({ kind: 'renewed', message: 'could not be matched' })
+      .mockResolvedValueOnce({ kind: 'failed' });
+
+    await get('/me', { token: 'expired-u' });
+    await post('/v1/tx/cross-chain/swaps', { token: 'expired-u' });
+
+    const headers = (mockFetch.mock.calls[1][1] as RequestInit).headers as Record<string, string>;
+    expect(headers['Authorization']).toBe('Bearer expired-u');
   });
 });
