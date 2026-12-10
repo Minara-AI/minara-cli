@@ -192,3 +192,62 @@ describe('lookupToken — metadata length caps (M-199)', () => {
     expect(t.name!.endsWith('…')).toBe(true);
   });
 });
+
+describe('lookupToken — lookalikes across chains (M-432)', () => {
+  const REAL_PEPE = { symbol: 'PEPE', name: 'Pepe', address: '0x6982508145454Ce325dDbE47a25d4ec3d2311933', chain: 'ethereum', marketCap: 3_000_000_000 };
+  const BRIDGED_PEPE = { symbol: 'PEPE', name: 'Pepe (Base)', address: '0x2222222222222222222222222222222222222222', chain: 'base', marketCap: 100_000_000 };
+  const FAKE_PEPE = { symbol: 'PEPE', name: 'Pepe', address: 'FakePepe11111111111111111111111111111111111', chain: 'solana', marketCap: 5_000 };
+  const NO_MC_PEPE = { symbol: 'PEPE', name: 'Pepe', address: '0x3333333333333333333333333333333333333333', chain: 'bsc' };
+
+  it('lists a tiny-market-cap token on a cheap chain last, flagged, and never as "lowest gas"', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [FAKE_PEPE, REAL_PEPE] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(strip(a.join(' '))); });
+
+    const t = await lookupToken('$PEPE');
+
+    const choices = choicesOf();
+    expect(choices[0].value).toMatchObject({ address: REAL_PEPE.address }); // Enter picks the real one
+    expect(choices[1].value).toMatchObject({ address: FAKE_PEPE.address });
+    expect(strip(choices[1].name)).toContain('possible lookalike');
+    expect(strip(choices[1].name)).not.toContain('(lowest gas)');
+    expect(logs.join('\n')).toMatch(/used on 2 chains/);
+    expect(logs.join('\n')).toMatch(/1 of these has an unknown market cap or one under 1% of the largest/);
+    expect(t.address).toBe(REAL_PEPE.address);
+  });
+
+  it('keeps gas order among comparable tokens and tags only an unflagged first entry', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [REAL_PEPE, FAKE_PEPE, BRIDGED_PEPE] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+
+    await lookupToken('$PEPE');
+
+    const names = choicesOf().map((c) => strip(c.name));
+    expect(choicesOf().map((c) => (c.value as { chain: string }).chain)).toEqual(['base', 'ethereum', 'solana']);
+    expect(names[0]).toContain('(lowest gas)');
+    expect(names[2]).toContain('possible lookalike');
+  });
+
+  it('flags a candidate without a market cap when others have one', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [NO_MC_PEPE, REAL_PEPE] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+
+    await lookupToken('$PEPE');
+
+    const choices = choicesOf();
+    expect(choices[0].value).toMatchObject({ address: REAL_PEPE.address });
+    expect(strip(choices[1].name)).toContain('possible lookalike');
+  });
+
+  it('does not flag anything when no candidate has a market cap', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [
+      { ...NO_MC_PEPE }, { ...NO_MC_PEPE, address: '0x4444444444444444444444444444444444444444', chain: 'base' },
+    ] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+
+    await lookupToken('$PEPE');
+
+    expect(choicesOf().map((c) => strip(c.name)).join('\n')).not.toContain('possible lookalike');
+  });
+});

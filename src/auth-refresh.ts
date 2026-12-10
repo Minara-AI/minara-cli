@@ -12,6 +12,7 @@ import { confirm, input } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { loadCredentials, saveCredentials } from './config.js';
 import { sendEmailCode, verifyEmailCode } from './api/auth.js';
+import type { SessionIdentity } from './session.js';
 
 /** What happened after a 401, and whether the original request may be sent again. */
 export type ReAuthOutcome =
@@ -58,7 +59,9 @@ function provablyDifferentAccount(
  * user re-runs the command and goes through its confirmation again with
  * current quotes and prices (M-366).
  */
-export async function attemptReAuth(opts: { replayable?: boolean } = {}): Promise<ReAuthOutcome> {
+export async function attemptReAuth(
+  opts: { replayable?: boolean; expected?: SessionIdentity } = {},
+): Promise<ReAuthOutcome> {
   try {
     console.log('');
     console.log(
@@ -77,8 +80,13 @@ export async function attemptReAuth(opts: { replayable?: boolean } = {}): Promis
       return { kind: 'failed' };
     }
     // ── Determine email ─────────────────────────────────────────────────
+    // The account to compare with is the one the expiring token belonged to
+    // when this command loaded it. The credentials file may have been switched
+    // to another account since (e.g. a login in another terminal), so it is
+    // only used to pre-fill the email (M-432).
     const creds = loadCredentials();
-    let email = creds?.email;
+    const expected = opts.expected;
+    let email = expected?.email ?? creds?.email;
 
     if (!email) {
       email = await input({
@@ -146,14 +154,14 @@ export async function attemptReAuth(opts: { replayable?: boolean } = {}): Promis
     // Only the server's answer counts as the new identity, not the email
     // typed or remembered locally.
     const next = { id: user.id, email: user.email };
-    if (provablyDifferentAccount(creds, next)) {
+    if (provablyDifferentAccount(expected, next)) {
       const message = `Signed in as a different account (${newEmail}). The pending request was NOT retried. `
         + 'Run the command again if you want to perform it with this account.';
       console.log(chalk.yellow('⚠'), chalk.yellow(message));
       console.log('');
       return { kind: 'renewed', message };
     }
-    if (!provablySameAccount(creds, next)) {
+    if (!provablySameAccount(expected, next)) {
       const message = 'Signed in again, but the new session could not be matched to the expired one, '
         + 'so the pending request was NOT retried. Run the command again.';
       console.log(chalk.yellow('⚠'), chalk.yellow(message));

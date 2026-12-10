@@ -7,6 +7,7 @@ import type { ApiResponse, Chain } from './types.js';
 import { sanitizeTerminal } from './sanitize.js';
 import { SUPPORTED_CHAINS } from './types.js';
 import { loadConfig, configLoadErrorMessage } from './config.js';
+import { noteTransactionConfirmed } from './session.js';
 
 // ─── Logging helpers ─────────────────────────────────────────────────────────
 
@@ -300,6 +301,13 @@ function chainGasRank(chain?: string): number {
   return CHAIN_GAS_RANK[chain.toLowerCase()] ?? 30;
 }
 
+/**
+ * In a same-symbol picker, a token with a market cap below this share of the
+ * largest candidate (or with no market cap) is flagged as a likely lookalike
+ * and listed last, on whatever chain it is (M-432).
+ */
+export const LOOKALIKE_MCAP_RATIO = 0.01;
+
 // Third-party token metadata is shown in prompts, confirmations and agent
 // context: cap its length so it can't carry long injected text (M-199).
 export const TOKEN_SYMBOL_MAX = 24;
@@ -340,8 +348,11 @@ export interface LookupTokenOptions {
  *
  * When several candidates remain the user is prompted to pick one. Choices
  * show the full contract address and market cap, sorted by chain gas cost
- * and then market cap, with a warning when one chain has several tokens
- * using the same symbol.
+ * and then market cap. When the candidates share one symbol, a token with an
+ * unknown market cap or one under 1% of the largest is flagged as a likely
+ * lookalike and listed last, whatever its chain. Warnings are shown when one
+ * chain has several tokens with the symbol and when the symbol spans several
+ * chains.
  */
 export async function lookupToken(tokenInput: string, opts: LookupTokenOptions = {}): Promise<TokenDisplayInfo> {
   const trimmed = tokenInput.trim();
@@ -459,18 +470,28 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
     // ── Pick from candidates ─────────────────────────────────────────────
     const mcap = (t: typeof tokens[number]) => {
       const v = Number(t.marketCap);
-      return Number.isFinite(v) ? v : -1;
+      return Number.isFinite(v) && v > 0 ? v : -1;
     };
+    const chainKey = (t: typeof tokens[number]) => normalizeChain(chainOf(t)) ?? String(chainOf(t) ?? '');
+    const sameSymbol = new Set(tokens.map((t) => t.symbol?.toLowerCase())).size === 1;
+
+    // Anyone can deploy a token with a popular symbol on a cheap chain. When
+    // several tokens share the symbol, one whose market cap is unknown or under
+    // LOOKALIKE_MCAP_RATIO of the largest is treated as a likely lookalike on
+    // every chain, not just the chain of the real token: it is listed last,
+    // labelled, and never tagged "lowest gas" (M-432).
+    const maxMcap = Math.max(...tokens.map(mcap));
+    const lookalike = (t: typeof tokens[number]) =>
+      sameSymbol && tokens.length > 1 && maxMcap > 0 && mcap(t) < maxMcap * LOOKALIKE_MCAP_RATIO;
     const sorted = [...tokens].sort(
-      (a, b) => chainGasRank(chainOf(a)) - chainGasRank(chainOf(b)) || mcap(b) - mcap(a),
+      (a, b) => Number(lookalike(a)) - Number(lookalike(b))
+        || chainGasRank(chainOf(a)) - chainGasRank(chainOf(b))
+        || mcap(b) - mcap(a),
     );
     const perChain = new Map<string, number>();
-    for (const t of sorted) {
-      const c = normalizeChain(chainOf(t)) ?? String(chainOf(t) ?? '');
-      perChain.set(c, (perChain.get(c) ?? 0) + 1);
-    }
+    for (const t of sorted) perChain.set(chainKey(t), (perChain.get(chainKey(t)) ?? 0) + 1);
     const crowded = [...perChain.entries()].filter(([, n]) => n > 1);
-    const sameSymbol = new Set(sorted.map((t) => t.symbol?.toLowerCase())).size === 1;
+    const lookalikes = sorted.filter(lookalike);
 
     if (sameSymbol && sorted.length > 1) {
       info(`$${sorted[0].symbol} matches ${sorted.length} tokens`);
@@ -480,15 +501,24 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
     for (const [c, n] of crowded) {
       warn(`${n} different tokens use this symbol on ${displayChain(c)} — check the full contract address and market cap.`);
     }
+    if (sameSymbol && perChain.size > 1) {
+      warn(`This symbol is used on ${perChain.size} chains. Tokens with the same symbol on different chains can be unrelated — check the chain, market cap and full address.`);
+    }
+    if (lookalikes.length > 0) {
+      warn(`${lookalikes.length} of these ${lookalikes.length === 1 ? 'has' : 'have'} an unknown market cap or one under ${LOOKALIKE_MCAP_RATIO * 100}% of the largest — likely lookalike${lookalikes.length === 1 ? '' : 's'}, listed last.`);
+    }
 
-    const firstChainUnique = (perChain.get(normalizeChain(chainOf(sorted[0])) ?? String(chainOf(sorted[0]) ?? '')) ?? 0) === 1;
+    const first = sorted[0];
+    const firstChainUnique = (perChain.get(chainKey(first)) ?? 0) === 1;
     const selected = await select<typeof sorted[number]>({
       message: sameSymbol ? 'Select token (check the contract address):' : 'Select the correct token:',
       choices: sorted.map((t, i) => {
         const sym = t.symbol ? chalk.bold('$' + t.symbol) : '?';
         const chainName = displayChain(chainOf(t));
         const name = t.name ? ` — ${t.name}` : '';
-        const tag = sameSymbol && i === 0 && firstChainUnique ? chalk.green(' (lowest gas)') : '';
+        const tag = lookalike(t)
+          ? chalk.red(' ⚠ possible lookalike (small or unknown market cap)')
+          : sameSymbol && i === 0 && firstChainUnique ? chalk.green(' (lowest gas)') : '';
         const addr = t.address ? chalk.yellow(sanitizeTerminal(t.address)) : chalk.dim('(native token)');
         const mc = chalk.dim(`MC ${formatCompactUsd(t.marketCap)}`);
         return { name: `${sym}${name} ${chalk.cyan(`[${chainName}]`)}${tag}  ${mc}\n    ${addr}`, value: t };
@@ -589,6 +619,8 @@ export async function requireTransactionConfirmation(
     console.log(chalk.dim('Operation cancelled.'));
     process.exit(0);
   }
+  // Writes after a re-login need a confirmation given after it (M-432)
+  noteTransactionConfirmed();
 }
 
 // ─── Address validation ──────────────────────────────────────────────────────

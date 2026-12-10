@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync, unlinkSy
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Credentials } from './types.js';
+import { rememberSessionIdentity } from './session.js';
 
 const MINARA_DIR = join(homedir(), '.minara');
 const CREDENTIALS_FILE = join(MINARA_DIR, 'credentials.json');
@@ -78,6 +79,8 @@ export function requireAuth(): Credentials {
     console.error('You are not logged in. Run `minara login` first.');
     process.exit(1);
   }
+  // A re-login later in this command is compared with this account (M-432)
+  rememberSessionIdentity(creds.accessToken, { userId: creds.userId, email: creds.email });
   return creds;
 }
 

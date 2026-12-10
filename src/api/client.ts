@@ -1,6 +1,7 @@
 import { loadConfig } from '../config.js';
 import type { ApiResponse } from '../types.js';
 import { sanitizeDeep, sanitizeTerminal } from '../sanitize.js';
+import { noteRelogin, sessionIdentity, writesBlockedByRelogin, WRITES_BLOCKED_AFTER_RELOGIN_MESSAGE } from '../session.js';
 
 type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE' | 'PATCH';
 
@@ -104,6 +105,11 @@ function buildUrl(path: string, query?: Record<string, string | number | undefin
 
 // ── Core request implementation ───────────────────────────────────────────
 
+/** A read without side effects: GET, or a POST explicitly marked replayable. */
+function isReplayable(opts: RequestOptions): boolean {
+  return opts.replayable ?? (opts.method ?? 'GET') === 'GET';
+}
+
 /**
  * @param isRetry  When true, skip the 401 re-auth handler to prevent loops.
  */
@@ -114,6 +120,12 @@ async function requestImpl<T>(
 ): Promise<ApiResponse<T>> {
   const { method = 'GET', body, query, headers: extraHeaders } = opts;
   const token = currentToken(opts.token);
+
+  // After a re-login, a write needs a confirmation given after it: a batch
+  // must not continue with prices or a confirmation from before (M-432)
+  if (!isReplayable(opts) && writesBlockedByRelogin()) {
+    return { success: false, error: { code: 401, message: WRITES_BLOCKED_AFTER_RELOGIN_MESSAGE } };
+  }
 
   let url: string;
   try {
@@ -219,7 +231,12 @@ async function handleAuthExpired<T>(
     // Only reads are replayed. The rejected request was not executed, and a
     // write (trade, transfer, order, account change) must go back through the
     // command's confirmation with current quotes instead of being re-sent.
-    const outcome = await attemptReAuth({ replayable: opts.replayable ?? (opts.method ?? 'GET') === 'GET' });
+    const outcome = await attemptReAuth({
+      replayable: isReplayable(opts),
+      // The account this command's token belonged to, not the file's current one
+      expected: sessionIdentity(opts.token),
+    });
+    if (outcome.kind !== 'failed') noteRelogin();
 
     if (outcome.kind !== 'failed' && outcome.token && opts.token) {
       renewedTokens.set(opts.token, outcome.token); // same account confirmed

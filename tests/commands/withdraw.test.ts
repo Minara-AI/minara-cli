@@ -106,6 +106,25 @@ describe('withdraw command', () => {
     logSpy.mockRestore();
   });
 
+  it('caps third-party symbols in the asset list (M-432)', async () => {
+    mockGetAssets.mockResolvedValueOnce({ success: true, data: [{ symbol: 'SCAM'.repeat(60), balance: '1', chain: 'base' }] } as never);
+    mockSelect.mockResolvedValueOnce('solana');
+    mockInput
+      .mockResolvedValueOnce('0xToken')
+      .mockResolvedValueOnce('5')
+      .mockResolvedValueOnce('0xDest');
+    mockTransfer.mockResolvedValue({ success: true, data: { txId: 'tx2' } });
+
+    const { withdrawCommand } = await import('../../src/commands/withdraw.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await withdrawCommand.parseAsync([], { from: 'user' });
+
+    const out = logSpy.mock.calls.map((c) => String(c[0])).join('\n');
+    expect(out).toContain('SCAM');
+    expect(out).not.toContain('SCAM'.repeat(10));
+    logSpy.mockRestore();
+  });
+
   it('should cancel withdrawal when user declines confirmation', async () => {
     mockSelect.mockResolvedValueOnce('ethereum');
     mockInput
