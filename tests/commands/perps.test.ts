@@ -110,6 +110,8 @@ function getCmd(name: string) {
 beforeEach(() => {
   vi.clearAllMocks();
   mockRequireAuth.mockReturnValue({ accessToken: 'test-token' });
+  // Default: no autopilot strategies (tests that need one override this)
+  mockGetStrategies.mockResolvedValue({ success: true, data: [] as never });
   // Default: return HL-format summary for any sub-account so wallet pickers work
   mockGetSubAccountSummary.mockResolvedValue({
     success: true,
@@ -1239,6 +1241,51 @@ describe('perps close / order execution', () => {
     expect(process.exitCode).toBe(1);
     process.exitCode = 0;
     exitSpy.mockRestore();
+  });
+
+  // ── Autopilot lock on manual close / leverage / order (1a2425893f727f25) ──
+  const ACTIVE_AP = { success: true, data: [{ _id: 'ap1', name: 'Trend', status: 'active', symbols: ['ETH'], subAccountId: 'w-default' }] as never };
+
+  for (const [name, args] of [
+    ['close --all', ['close', '--all', '-y']],
+    ['close --symbol', ['close', '-s', 'ETH', '-y']],
+    ['leverage', ['leverage', '-s', 'ETH', '-l', '3', '-y']],
+    ['order', ['order', '-S', 'long', '-s', 'ETH', '-z', '0.1', '-y']],
+  ] as const) {
+    it(`${name}: refused while autopilot trades the wallet, exits non-zero`, async () => {
+      mockGetStrategies.mockResolvedValue(ACTIVE_AP);
+      const { errors, exitSpy } = captureOutput();
+
+      const cmd = await getCmd(args[0]);
+      await expect(cmd.parseAsync(args.slice(1) as string[], { from: 'user' })).rejects.toThrow('exit');
+
+      expect(errors.join('\n')).toMatch(/Autopilot "Trend" is ON.*Turn off autopilot first/s);
+      expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+      expect(mockUpdateLeverage).not.toHaveBeenCalled();
+      exitSpy.mockRestore();
+    });
+  }
+
+  it('close: fails closed when the autopilot status cannot be read', async () => {
+    mockGetStrategies.mockResolvedValue({ success: false, error: { code: 500, message: 'down' } });
+    const { errors, exitSpy } = captureOutput();
+
+    const cmd = await getCmd('close');
+    await expect(cmd.parseAsync(['--all', '-y'], { from: 'user' })).rejects.toThrow('exit');
+
+    expect(errors.join('\n')).toMatch(/Could not check whether autopilot is on/);
+    expect(vi.mocked(perpsApi.placeOrders)).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('close: autopilot on another wallet does not block this one', async () => {
+    mockGetStrategies.mockResolvedValue({ success: true, data: [{ _id: 'ap2', status: 'active', symbols: ['BTC'], subAccountId: 'w-sub1' }] as never });
+    captureOutput();
+
+    const cmd = await getCmd('close');
+    await cmd.parseAsync(['-s', 'ETH', '-y'], { from: 'user' });
+
+    expect(vi.mocked(perpsApi.placeOrders)).toHaveBeenCalledOnce();
   });
 
   it('close: a partial fill is not reported as closed', async () => {

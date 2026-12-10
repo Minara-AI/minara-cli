@@ -541,15 +541,37 @@ export function isSimulateError(
 }
 
 /** Pretty-print swap simulation result with wei-to-USD conversion */
+/**
+ * Token symbol and name in a quote are third-party metadata: strip control
+ * sequences and cap their length (as in token pickers and tables), also in
+ * JSON output, which agents read (M-432).
+ */
+function cleanSimulationTokens<T extends CrossChainSwapsSimulateResultDto | CrossChainSwapsSimulateErrorDto>(result: T): T {
+  if (isSimulateError(result)) return result;
+  const capChange = <C extends { token?: { symbol?: unknown; name?: unknown } }>(change: C): C => {
+    if (!change?.token) return change;
+    const token = { ...change.token };
+    if (token.symbol !== undefined && token.symbol !== null) token.symbol = cleanTokenText(token.symbol, TOKEN_SYMBOL_MAX);
+    if (token.name !== undefined && token.name !== null) token.name = cleanTokenText(token.name, TOKEN_NAME_MAX);
+    return { ...change, token };
+  };
+  return {
+    ...result,
+    increased: Array.isArray(result.increased) ? result.increased.map(capChange) : result.increased,
+    decreased: Array.isArray(result.decreased) ? result.decreased.map(capChange) : result.decreased,
+  };
+}
+
 export function printSwapSimulation(
   result: CrossChainSwapsSimulateResultDto | CrossChainSwapsSimulateErrorDto,
 ): void {
+  result = cleanSimulationTokens(result);
   if (_rawJson) {
     console.log(JSON.stringify(result, null, 2));
     return;
   }
 
-  // Token symbol / name come from third-party metadata
+  // Every other string in the quote is third-party data too
   result = sanitizeDeep(result);
 
   // Handle error case

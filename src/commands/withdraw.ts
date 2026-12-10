@@ -3,7 +3,7 @@ import { input } from '@inquirer/prompts';
 import chalk from 'chalk';
 import { transfer, getAssets } from '../api/crosschain.js';
 import { requireAuth } from '../config.js';
-import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain, sanitizeTerminal, recipientAddressWarning, warn } from '../utils.js';
+import { success, spinner, assertApiOk, selectChain, wrapAction, requireTransactionConfirmation, lookupToken, validateAddress, parseChainOption, assertTokenOnChain, sanitizeTerminal, recipientAddressWarning, warn, cleanTokenText, TOKEN_SYMBOL_MAX } from '../utils.js';
 import type { Chain } from '../types.js';
 import { requireTouchId } from '../touchid.js';
 import { printTxResult } from '../formatters.js';
@@ -48,9 +48,9 @@ export const withdrawCommand = new Command('withdraw')
           console.log('');
           console.log(chalk.dim('Your current assets:'));
           for (const asset of assets.slice(0, 15)) {
-            const sym = sanitizeTerminal(asset.symbol ?? asset.tokenSymbol ?? '');
-            const bal = sanitizeTerminal(asset.balance ?? asset.amount ?? '');
-            const ch = sanitizeTerminal(asset.chain ?? asset.chainName ?? '');
+            const sym = cleanTokenText(asset.symbol ?? asset.tokenSymbol ?? '', TOKEN_SYMBOL_MAX);
+            const bal = cleanTokenText(asset.balance ?? asset.amount ?? '', 40);
+            const ch = cleanTokenText(asset.chain ?? asset.chainName ?? '', 32);
             if (sym || bal) {
               console.log(chalk.dim(`  ${sym}  ${bal}  (${ch})`));
             }

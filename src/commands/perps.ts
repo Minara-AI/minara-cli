@@ -372,6 +372,29 @@ function strategyDisplayName(s: AutopilotState): string {
   return 'Unnamed';
 }
 
+/**
+ * Manual trading on a wallet that an autopilot strategy is trading fights the
+ * AI, which may undo it right away. Orders, closes and leverage changes are
+ * refused until autopilot is turned off for that wallet. Fails closed: if the
+ * strategies can't be read, nothing is sent.
+ */
+async function assertAutopilotOff(token: string, wallet: PerpSubAccount, action: string): Promise<void> {
+  const spin = spinner('Checking autopilot…');
+  const res = await perpsApi.getStrategies(token);
+  spin.stop();
+  if (!res.success) {
+    throw new Error(`Could not check whether autopilot is on for ${getSubAccountLabel(wallet)}, so no ${action} was sent. Try again.`);
+  }
+  const states = parseStrategies(res.data ?? []).map(strategyToState);
+  const active = getAllStrategiesForWallet(states, getSubAccountId(wallet), !!wallet.isDefault).find((st) => st.active);
+  if (active) {
+    throw new Error(
+      `Autopilot "${strategyDisplayName(active)}" is ON for ${getSubAccountLabel(wallet)} (trading ${active.symbols?.map((x) => sanitizeTerminal(x)).join(', ') || 'unknown symbols'}). `
+      + `No ${action} is allowed while AI is trading this wallet. Turn off autopilot first: minara perps autopilot`,
+    );
+  }
+}
+
 /** Normalize supported-symbols response: handles string[], object[] with symbol/name key, or nested structures. */
 function extractSymbolNames(data: unknown): string[] {
   const fallback = ['BTC', 'ETH', 'SOL'];
@@ -648,21 +671,8 @@ const orderCmd = new Command('order')
     if (!resolved) return;
     const { wallet, walletId } = resolved;
 
-    // Check autopilot for this wallet
-    const apSpin = spinner('Checking autopilot…');
-    const allStates = await getAllAutopilotStates(creds.accessToken);
-    apSpin.stop();
-    const wId = getSubAccountId(wallet);
-    const walletStrategies = getAllStrategiesForWallet(allStates, wId, !!wallet.isDefault);
-    const activeStrategy = walletStrategies.find((s) => s.active);
-    if (activeStrategy) {
-      console.log('');
-      warn(`Autopilot "${strategyDisplayName(activeStrategy)}" is ON for "${wallet.name ?? 'this wallet'}". Manual order placement is disabled while AI is trading.`);
-      info(`Trading symbols: ${activeStrategy.symbols?.join(', ') ?? 'unknown'}`);
-      info('Turn off autopilot first: minara perps autopilot');
-      console.log('');
-      return;
-    }
+    // Manual orders are refused while autopilot trades this wallet
+    await assertAutopilotOff(creds.accessToken, wallet, 'manual order');
 
     // Determine if running in non-interactive mode
     const nonInteractive = opts.side && opts.symbol && opts.size;
@@ -1009,6 +1019,9 @@ const closeCmd = new Command('close')
     if (!resolved) return;
     const { wallet, walletId } = resolved;
 
+    // Closing positions under autopilot fights the AI, which may reopen them
+    await assertAutopilotOff(creds.accessToken, wallet, 'manual close');
+
     const spin = spinner('Fetching positions…');
     let d: Record<string, unknown>;
     const wId = getSubAccountId(wallet);
@@ -1254,6 +1267,9 @@ const leverageCmd = new Command('leverage')
     const resolved = await resolveWallet(creds.accessToken, opts.wallet, 'Update leverage on which wallet?');
     if (!resolved) return;
     const { wallet, walletId } = resolved;
+
+    // Leverage and margin mode apply to the AI's positions too
+    await assertAutopilotOff(creds.accessToken, wallet, 'leverage change');
 
     const metaSpin = spinner('Fetching available assets…');
     const assets = await perpsApi.getAssetMeta();
@@ -2463,16 +2479,8 @@ const askCmd = new Command('ask')
     if (!resolved) return;
     const { wallet: orderWallet, walletId: orderWalletId } = resolved;
 
-    // Check autopilot for this wallet before placing
-    const allStates = await getAllAutopilotStates(creds.accessToken);
-    const orderWId = getSubAccountId(orderWallet);
-    const orderWStrategies = getAllStrategiesForWallet(allStates, orderWId, !!orderWallet.isDefault);
-    const activeAsk = orderWStrategies.find((s) => s.active);
-    if (activeAsk) {
-      warn(`Autopilot "${strategyDisplayName(activeAsk)}" is ON for "${orderWallet.name ?? 'this wallet'}" — manual orders are disabled.`);
-      info('Turn off autopilot first: minara perps autopilot');
-      return;
-    }
+    // Manual orders are refused while autopilot trades this wallet
+    await assertAutopilotOff(creds.accessToken, orderWallet, 'manual order');
 
     // The order uses the wallet's current leverage setting, not the value typed above
     const walletLev = orderWallet.address
