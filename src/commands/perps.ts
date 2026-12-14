@@ -259,6 +259,59 @@ async function resolveWallet(
   return { wallet, walletId: wallet.isDefault ? undefined : (wId || undefined) };
 }
 
+/**
+ * Per-coin leverage and margin mode of the wallet an action goes to.
+ * A sub-wallet is read from its own address, or — when the wallet list has no
+ * address for it — from its Minara summary (Hyperliquid clearinghouse format).
+ * Never from the default wallet (1a2584fe46293dfb). Only open positions are
+ * listed. `known` is false when the wallet's state could not be read at all.
+ */
+async function readWalletLeverages(
+  token: string,
+  wallet: PerpSubAccount,
+  walletId: string | undefined,
+): Promise<{ leverages: perpsApi.HlLeverageInfo[]; known: boolean }> {
+  try {
+    return await readWalletLeveragesUnsafe(token, wallet, walletId);
+  } catch {
+    return { leverages: [], known: false };
+  }
+}
+
+async function readWalletLeveragesUnsafe(
+  token: string,
+  wallet: PerpSubAccount,
+  walletId: string | undefined,
+): Promise<{ leverages: perpsApi.HlLeverageInfo[]; known: boolean }> {
+  if (walletId) {
+    if (wallet.address) return { leverages: await perpsApi.getUserLeverage(wallet.address), known: true };
+    const res = await perpsApi.getSubAccountSummary(token, walletId);
+    if (!res.success || !res.data) return { leverages: [], known: false };
+    const raw = res.data as Record<string, unknown>;
+    const inner = (raw.data && typeof raw.data === 'object' ? raw.data : raw) as Record<string, unknown>;
+    const positions = Array.isArray(inner.assetPositions) ? inner.assetPositions as Record<string, unknown>[] : [];
+    const leverages: perpsApi.HlLeverageInfo[] = [];
+    for (const ap of positions) {
+      const pos = (ap.position ?? ap) as Record<string, unknown>;
+      const lev = pos.leverage as { type?: unknown; value?: unknown } | undefined;
+      const value = Number(lev?.value);
+      if (typeof pos.coin !== 'string' || !lev || !Number.isFinite(value)) continue;
+      leverages.push({
+        coin: sanitizeTerminal(pos.coin),
+        leverageType: sanitizeTerminal(lev.type ?? ''),
+        leverageValue: value,
+        maxLeverage: Number(pos.maxLeverage) || 0,
+      });
+    }
+    return { leverages, known: true };
+  }
+  const address = await perpsApi.getPerpsAddress(token);
+  if (!address) return { leverages: [], known: false };
+  return { leverages: await perpsApi.getUserLeverage(address), known: true };
+}
+
+const UNKNOWN_LEVERAGE = "unknown (could not read this wallet's leverage)";
+
 // ─── autopilot helpers ───────────────────────────────────────────────────
 
 interface AutopilotState {
@@ -682,10 +735,9 @@ const orderCmd = new Command('order')
     const dataSpin = spinner('Fetching market data…');
     // Leverage is per wallet: read it from the wallet this order goes to. A
     // sub-wallet must never show the default wallet's leverage.
-    const address = walletId ? (wallet.address ?? null) : await perpsApi.getPerpsAddress(creds.accessToken);
-    const [assets, leverages] = await Promise.all([
+    const [assets, { leverages, known: leverageKnown }] = await Promise.all([
       perpsApi.getAssetMeta(),
-      address ? perpsApi.getUserLeverage(address) : Promise.resolve([]),
+      readWalletLeverages(creds.accessToken, wallet, walletId),
     ]);
     dataSpin.stop();
 
@@ -740,7 +792,7 @@ const orderCmd = new Command('order')
     const currentLev = leverageMap.get(asset.toUpperCase());
     if (currentLev) {
       info(`Current leverage on ${getSubAccountLabel(wallet)}: ${currentLev.value}x (${currentLev.type})`);
-    } else if (!address) {
+    } else if (!leverageKnown) {
       warn(`Could not read the leverage of ${getSubAccountLabel(wallet)}.`);
     } else {
       info(`No leverage set for ${asset} on ${getSubAccountLabel(wallet)} — use 'minara perps leverage' to configure`);
@@ -883,7 +935,7 @@ const orderCmd = new Command('order')
 
     const priceLabel = orderType === 'market' ? `Market (~$${marketPx ?? limitPx})` : `$${limitPx}`;
 
-    const levLabel = currentLev ? `${currentLev.value}x (${currentLev.type})` : (address ? '—' : 'unknown');
+    const levLabel = currentLev ? `${currentLev.value}x (${currentLev.type})` : (leverageKnown ? '—' : UNKNOWN_LEVERAGE);
 
     console.log('');
     console.log(chalk.bold('Order Preview:'));
@@ -1066,7 +1118,21 @@ const closeCmd = new Command('close')
       console.log('');
 
       if (!opts.yes) {
-        await requireTransactionConfirmation(`Close ${positionsToClose.length} position(s) @ Market`);
+        // Show which wallet the positions are closed on (1a2586073e908681)
+        await requireTransactionConfirmation(
+          `Close ${positionsToClose.length} position(s) @ Market on ${walletText(wallet)}`,
+          undefined,
+          {
+            extra: [
+              ['Wallet', walletText(wallet)],
+              ...positionsToClose.map((p, i): [string, string] => {
+                const side = String(p.side ?? '').toLowerCase();
+                const sideLabel = side === 'long' || side === 'buy' ? 'LONG' : 'SHORT';
+                return [`Position ${i + 1}`, `${sanitizeTerminal(p.symbol ?? '')} ${sideLabel} ${sanitizeTerminal(p.size ?? '')}`];
+              }),
+            ],
+          },
+        );
       }
       await requireTouchId();
 
@@ -1221,7 +1287,16 @@ const closeCmd = new Command('close')
     console.log('');
 
     if (!opts.yes) {
-      await requireTransactionConfirmation(`Close ${sideLabel} ${symbol} · size ${sz} @ Market (~$${marketPx.toLocaleString()})`);
+      await requireTransactionConfirmation(
+        `Close ${sideLabel} ${symbol} · size ${sz} @ Market (~$${marketPx.toLocaleString()})`,
+        undefined,
+        {
+          extra: [
+            ['Wallet', walletText(wallet)],
+            ['Position', `${sanitizeTerminal(symbol)} ${sideLabel} ${sanitizeTerminal(sz)}`],
+          ],
+        },
+      );
     }
     await requireTouchId();
 
@@ -1250,7 +1325,7 @@ const leverageCmd = new Command('leverage')
   .option(WALLET_OPT[0], WALLET_OPT[1])
   .option('-s, --symbol <TOKEN>', 'Target token symbol (e.g. ETH, SOL, BTC)')
   .option('-l, --leverage <VALUE>', 'Leverage multiplier (e.g. 2, 3, 5, 10)')
-  .option('-m, --margin <MODE>', 'Margin mode: cross or isolated (default: cross when --symbol and --leverage are given)')
+  .option('-m, --margin <MODE>', 'Margin mode: cross or isolated (default: keep the current mode)')
   .option('-y, --yes', 'Skip transaction confirmation (Touch ID still required if enabled)')
   .action(wrapAction(async (opts: LeverageOpts) => {
     const creds = requireAuth();
@@ -1324,14 +1399,29 @@ const leverageCmd = new Command('leverage')
       });
     }
 
-    // Determine margin mode (cross vs isolated)
-    // Explicit --margin wins; in non-interactive mode with both symbol and
-    // leverage, default to cross margin (shown in the confirmation below).
+    // Determine margin mode (cross vs isolated). Explicit --margin wins.
+    // Otherwise an open position keeps its mode: silently switching an
+    // isolated position to cross puts the whole wallet's margin at risk
+    // (M-469). Without an open position the default stays cross. When the
+    // wallet could not be read, non-interactive use must pass --margin.
+    const { leverages: walletLevs, known: walletLevKnown } = await readWalletLeverages(creds.accessToken, wallet, walletId);
+    const currentLev = walletLevs.find((l) => l.coin.toUpperCase() === symbol.toUpperCase());
+    const currentType = currentLev?.leverageType.toLowerCase();
+    const currentIsCross = currentType === 'cross' ? true : currentType === 'isolated' ? false : undefined;
     let isCross: boolean;
     if (marginFlag !== undefined) {
       isCross = marginFlag;
     } else if (opts.symbol && opts.leverage) {
-      isCross = true;
+      if (currentIsCross !== undefined) {
+        isCross = currentIsCross;
+      } else if (walletLevKnown) {
+        isCross = true;
+      } else {
+        throw new Error(
+          `Could not read ${walletText(wallet)}, so the current margin mode of ${symbol} is unknown. `
+          + 'Pass --margin cross or --margin isolated.',
+        );
+      }
     } else {
       isCross = await select({
         message: 'Margin mode:',
@@ -1339,8 +1429,13 @@ const leverageCmd = new Command('leverage')
           { name: 'Cross', value: true },
           { name: 'Isolated', value: false },
         ],
+        default: currentIsCross ?? true,
       });
     }
+    const modeName = (cross: boolean) => (cross ? 'Cross' : 'Isolated');
+    const marginRow = currentIsCross !== undefined && currentIsCross !== isCross
+      ? `${modeName(currentIsCross)} → ${modeName(isCross)}`
+      : modeName(isCross);
 
     // Changing leverage / margin mode alters liquidation risk on real positions
     if (!opts.yes) {
@@ -1352,7 +1447,7 @@ const leverageCmd = new Command('leverage')
             ['Wallet', walletText(wallet)],
             ['Symbol', symbol],
             ['Leverage', `${leverage}x (max ${maxLev}x)`],
-            ['Margin', isCross ? 'Cross' : 'Isolated'],
+            ['Margin', marginRow],
           ],
         },
       );
@@ -2339,7 +2434,10 @@ const transferCmd = new Command('transfer')
     console.log('');
 
     if (!opts.yes) {
-      await requireTransactionConfirmation(`Transfer ${amount} USDC`);
+      await requireTransactionConfirmation(`Transfer ${amount} USDC between perps wallets`, undefined, {
+        amount: `${amount} USDC`,
+        extra: [['From', walletText(from)], ['To', walletText(to)]],
+      });
     }
     await requireTouchId();
 
@@ -2483,10 +2581,11 @@ const askCmd = new Command('ask')
     await assertAutopilotOff(creds.accessToken, orderWallet, 'manual order');
 
     // The order uses the wallet's current leverage setting, not the value typed above
-    const walletLev = orderWallet.address
-      ? (await perpsApi.getUserLeverage(orderWallet.address)).find((l) => l.coin.toUpperCase() === symbol.toUpperCase())
-      : undefined;
-    const walletLevLabel = walletLev ? `${walletLev.leverageValue}x (${walletLev.leverageType})` : 'unknown';
+    const { leverages: orderWalletLevs, known: orderLevKnown } = await readWalletLeverages(creds.accessToken, orderWallet, orderWalletId);
+    const walletLev = orderWalletLevs.find((l) => l.coin.toUpperCase() === symbol.toUpperCase());
+    const walletLevLabel = walletLev
+      ? `${walletLev.leverageValue}x (${walletLev.leverageType})`
+      : (orderLevKnown ? 'not set (no open position)' : UNKNOWN_LEVERAGE);
     if (!walletLev || walletLev.leverageValue !== requestedLev) {
       warn(`This order uses the wallet's current ${symbol} leverage (${walletLevLabel}), not the ${requestedLev}x used for the analysis.`);
       info(`Change it first with: minara perps leverage -s ${symbol} -l ${requestedLev}`);

@@ -373,6 +373,26 @@ describe('perps transfer command', () => {
     logSpy.mockRestore();
   });
 
+  it('the transfer confirmation shows From and To wallets', async () => {
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT, WALLET_SUB1] as never });
+    const mockNumber = vi.mocked((await import('@inquirer/prompts')).number);
+    mockSelect.mockReset();
+    mockNumber.mockReset();
+    mockSelect.mockResolvedValueOnce(WALLET_DEFAULT as never);
+    mockSelect.mockResolvedValueOnce(WALLET_SUB1 as never);
+    mockNumber.mockResolvedValueOnce(50 as never);
+    mockTransferFunds.mockResolvedValue({ success: true, data: { txHash: '0xTransfer' } });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const cmd = await getCmd('transfer');
+    cmd.setOptionValue('yes', undefined); // the singleton keeps -y from the previous test
+    await cmd.parseAsync([], { from: 'user' });
+
+    const utils = await import('../../src/utils.js');
+    const call = vi.mocked(utils.requireTransactionConfirmation).mock.calls[0];
+    expect(call[2]?.extra).toEqual([['From', 'Main (default)'], ['To', 'Bot-1']]);
+  });
+
   it('should require at least 2 wallets', async () => {
     mockListSubAccounts.mockResolvedValue({
       success: true, data: [WALLET_DEFAULT] as never,
@@ -612,6 +632,12 @@ describe('perps leverage command', () => {
         assetPositions: [],
       },
     });
+    // Current ETH / SOL positions use cross margin: `leverage` keeps that mode (M-469)
+    vi.mocked(perpsApi.getPerpsAddress).mockResolvedValue('0xAAA');
+    vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([
+      { coin: 'ETH', leverageValue: 5, leverageType: 'cross', maxLeverage: 50 },
+      { coin: 'SOL', leverageValue: 5, leverageType: 'cross', maxLeverage: 20 },
+    ] as never);
   });
 
   it('should set leverage non-interactively with --symbol and --leverage flags', async () => {
@@ -796,6 +822,8 @@ describe('perps confirmation gates', () => {
     mockGetAssetMeta.mockResolvedValue(ASSETS);
     mockUpdateLeverage.mockResolvedValue({ success: true, data: undefined });
     vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.mocked(perpsApi.getPerpsAddress).mockResolvedValue('0xAAA');
+    vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([{ coin: 'ETH', leverageValue: 5, leverageType: 'cross', maxLeverage: 50 }] as never);
   });
 
   it('leverage: asks for transaction confirmation and Touch ID before updating', async () => {
@@ -835,6 +863,56 @@ describe('perps confirmation gates', () => {
     await cmd.parseAsync(['-s', 'ETH', '-l', '3', '--margin', 'isolated'], { from: 'user' });
 
     expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: false, leverage: 3 }));
+  });
+
+  it('leverage: keeps an isolated position isolated without --margin (M-469)', async () => {
+    vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([{ coin: 'ETH', leverageValue: 3, leverageType: 'isolated', maxLeverage: 50 }] as never);
+    const { cmd } = await freshCmd('leverage');
+    await cmd.parseAsync(['-s', 'ETH', '-l', '5', '-y'], { from: 'user' });
+
+    expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: false, leverage: 5 }));
+  });
+
+  it('leverage: without an open position, -s/-l without --margin still defaults to cross', async () => {
+    vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([] as never); // no ETH position
+    const { cmd, txConfirm } = await freshCmd('leverage');
+    await cmd.parseAsync(['-s', 'ETH', '-l', '5'], { from: 'user' });
+
+    expect(txConfirm.mock.calls[0][2]?.extra).toContainEqual(['Margin', 'Cross']);
+    expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: true, leverage: 5 }));
+  });
+
+  it('leverage: when the wallet cannot be read, non-interactive use without --margin fails (M-469)', async () => {
+    vi.mocked(perpsApi.getPerpsAddress).mockResolvedValue(null as never); // wallet unreadable
+    const { cmd } = await freshCmd('leverage');
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
+    const errors: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...a) => { errors.push(a.join(' ')); });
+
+    await expect(cmd.parseAsync(['-s', 'ETH', '-l', '5', '-y'], { from: 'user' })).rejects.toThrow('exit');
+    expect(errors.join('\n')).toMatch(/Pass --margin cross or --margin isolated/);
+    expect(mockUpdateLeverage).not.toHaveBeenCalled();
+    exitSpy.mockRestore();
+  });
+
+  it('leverage: an explicit --margin that changes the mode shows "Isolated → Cross"', async () => {
+    vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([{ coin: 'ETH', leverageValue: 3, leverageType: 'isolated', maxLeverage: 50 }] as never);
+    const { cmd, txConfirm } = await freshCmd('leverage');
+    await cmd.parseAsync(['-s', 'ETH', '-l', '5', '--margin', 'cross'], { from: 'user' });
+
+    expect(txConfirm.mock.calls[0][2]?.extra).toContainEqual(['Margin', 'Isolated → Cross']);
+    expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: true }));
+  });
+
+  it('leverage: a sub-wallet\'s mode is read from that wallet, never the default one', async () => {
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT, WALLET_SUB1] as never });
+    vi.mocked(perpsApi.getUserLeverage).mockImplementation(async (addr: string) => (addr === '0xBBB'
+      ? [{ coin: 'ETH', leverageValue: 3, leverageType: 'isolated', maxLeverage: 50 }]
+      : [{ coin: 'ETH', leverageValue: 20, leverageType: 'cross', maxLeverage: 50 }]) as never);
+    const { cmd } = await freshCmd('leverage');
+    await cmd.parseAsync(['-w', 'Bot-1', '-s', 'ETH', '-l', '5', '-y'], { from: 'user' });
+
+    expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: false, subAccountId: 'w-sub1' }));
   });
 
   it('leverage: rejects an invalid --margin value', async () => {
@@ -1127,6 +1205,41 @@ describe('perps close / order execution', () => {
     expect(details?.extra).toContainEqual(['Wallet', 'Bot-1']);
   });
 
+  it('order: a sub-wallet without an address in the list is read from its own summary (1a2584fe46293dfb)', async () => {
+    const SUB_NO_ADDR = { ...WALLET_SUB1, address: undefined };
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT, SUB_NO_ADDR] as never });
+    mockGetSubAccountSummary.mockImplementation(async (_t: string, id: string) => ({
+      success: true,
+      data: id === 'w-sub1'
+        ? { marginSummary: { accountValue: '300' }, assetPositions: [{ position: { coin: 'ETH', szi: '0.5', leverage: { type: 'isolated', value: 4 }, maxLeverage: 25 } }] }
+        : { marginSummary: { accountValue: '1000' }, assetPositions: [] },
+    }) as never);
+    vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([{ coin: 'ETH', leverageValue: 20, leverageType: 'cross' }] as never);
+
+    const cmd = await getCmd('order');
+    const utils = await import('../../src/utils.js');
+    await cmd.parseAsync(['-w', 'Bot-1', '-S', 'long', '-s', 'ETH', '-z', '0.1'], { from: 'user' });
+
+    expect(vi.mocked(perpsApi.getUserLeverage)).not.toHaveBeenCalled(); // never the default wallet
+    expect(vi.mocked(perpsApi.getPerpsAddress)).not.toHaveBeenCalled();
+    const details = vi.mocked(utils.requireTransactionConfirmation).mock.calls[0][2];
+    expect(details?.extra).toContainEqual(['Leverage', '4x (isolated)']);
+  });
+
+  it('order: says plainly when a sub-wallet\'s leverage cannot be read', async () => {
+    const SUB_NO_ADDR = { ...WALLET_SUB1, address: undefined };
+    mockListSubAccounts.mockResolvedValue({ success: true, data: [WALLET_DEFAULT, SUB_NO_ADDR] as never });
+    mockGetSubAccountSummary.mockResolvedValue({ success: false, error: { code: 500, message: 'down' } } as never);
+
+    const cmd = await getCmd('order');
+    const utils = await import('../../src/utils.js');
+    await cmd.parseAsync(['-w', 'Bot-1', '-S', 'long', '-s', 'ETH', '-z', '0.1'], { from: 'user' });
+
+    expect(vi.mocked(perpsApi.getUserLeverage)).not.toHaveBeenCalled();
+    const details = vi.mocked(utils.requireTransactionConfirmation).mock.calls[0][2];
+    expect(details?.extra).toContainEqual(['Leverage', "unknown (could not read this wallet's leverage)"]);
+  });
+
   // Hyperliquid answers status "ok" even when an individual order is rejected
   const hlOrderRes = (statuses: unknown[]) => ({
     success: true, data: { status: 'ok', response: { type: 'order', data: { statuses } } } as never,
@@ -1286,6 +1399,38 @@ describe('perps close / order execution', () => {
     await cmd.parseAsync(['-s', 'ETH', '-y'], { from: 'user' });
 
     expect(vi.mocked(perpsApi.placeOrders)).toHaveBeenCalledOnce();
+  });
+
+  // ── Confirmations name the wallet (1a2586073e908681) ─────────────────
+  const confirmText = async (callIdx = 0) => {
+    const utils = await import('../../src/utils.js');
+    const call = vi.mocked(utils.requireTransactionConfirmation).mock.calls[callIdx];
+    return [call[0], ...((call[2]?.extra ?? []) as [string, string][]).map(([k, v]) => `${k}: ${v}`)].join('\n');
+  };
+
+  it('close --symbol: the confirmation shows the wallet and the position', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ filled: { totalSz: '0.5', avgPx: '3466', oid: 1 } }]));
+    captureOutput();
+
+    const cmd = await getCmd('close');
+    cmd.setOptionValue('yes', undefined);
+    await cmd.parseAsync(['-s', 'ETH'], { from: 'user' });
+
+    const text = await confirmText();
+    expect(text).toMatch(/Wallet: Main \(default\)/);
+    expect(text).toMatch(/Position 1: ETH LONG 0\.5/);
+    expect(text).toMatch(/on Main \(default\)/);
+  });
+
+  it('close --all: the confirmation shows the wallet', async () => {
+    vi.mocked(perpsApi.placeOrders).mockResolvedValue(hlOrderRes([{ filled: { totalSz: '0.5', avgPx: '3466', oid: 1 } }]));
+    captureOutput();
+
+    const cmd = await getCmd('close');
+    cmd.setOptionValue('yes', undefined);
+    await cmd.parseAsync(['--all'], { from: 'user' });
+
+    expect(await confirmText()).toMatch(/Wallet: Main \(default\)/);
   });
 
   it('close: a partial fill is not reported as closed', async () => {
