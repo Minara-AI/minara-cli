@@ -263,10 +263,22 @@ async function resolveWallet(
  * Per-coin leverage and margin mode of the wallet an action goes to.
  * A sub-wallet is read from its own address, or — when the wallet list has no
  * address for it — from its Minara summary (Hyperliquid clearinghouse format).
- * Never from the default wallet (1a2584fe46293dfb). `known` is false when the
- * wallet's state could not be read at all.
+ * Never from the default wallet (1a2584fe46293dfb). Only open positions are
+ * listed. `known` is false when the wallet's state could not be read at all.
  */
 async function readWalletLeverages(
+  token: string,
+  wallet: PerpSubAccount,
+  walletId: string | undefined,
+): Promise<{ leverages: perpsApi.HlLeverageInfo[]; known: boolean }> {
+  try {
+    return await readWalletLeveragesUnsafe(token, wallet, walletId);
+  } catch {
+    return { leverages: [], known: false };
+  }
+}
+
+async function readWalletLeveragesUnsafe(
   token: string,
   wallet: PerpSubAccount,
   walletId: string | undefined,
@@ -1388,10 +1400,11 @@ const leverageCmd = new Command('leverage')
     }
 
     // Determine margin mode (cross vs isolated). Explicit --margin wins.
-    // Otherwise keep the mode the position already has: silently switching an
+    // Otherwise an open position keeps its mode: silently switching an
     // isolated position to cross puts the whole wallet's margin at risk
-    // (M-469). Non-interactive without a known mode → require --margin.
-    const { leverages: walletLevs } = await readWalletLeverages(creds.accessToken, wallet, walletId);
+    // (M-469). Without an open position the default stays cross. When the
+    // wallet could not be read, non-interactive use must pass --margin.
+    const { leverages: walletLevs, known: walletLevKnown } = await readWalletLeverages(creds.accessToken, wallet, walletId);
     const currentLev = walletLevs.find((l) => l.coin.toUpperCase() === symbol.toUpperCase());
     const currentType = currentLev?.leverageType.toLowerCase();
     const currentIsCross = currentType === 'cross' ? true : currentType === 'isolated' ? false : undefined;
@@ -1399,13 +1412,16 @@ const leverageCmd = new Command('leverage')
     if (marginFlag !== undefined) {
       isCross = marginFlag;
     } else if (opts.symbol && opts.leverage) {
-      if (currentIsCross === undefined) {
+      if (currentIsCross !== undefined) {
+        isCross = currentIsCross;
+      } else if (walletLevKnown) {
+        isCross = true;
+      } else {
         throw new Error(
-          `Could not read the current margin mode of ${symbol} on ${walletText(wallet)}. `
+          `Could not read ${walletText(wallet)}, so the current margin mode of ${symbol} is unknown. `
           + 'Pass --margin cross or --margin isolated.',
         );
       }
-      isCross = currentIsCross;
     } else {
       isCross = await select({
         message: 'Margin mode:',

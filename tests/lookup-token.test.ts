@@ -150,7 +150,7 @@ describe('lookupToken — chain filter', () => {
     expect(t).toMatchObject({ address: realBaseS.address, chain: 'base' });
     // the Sonic coin is never offered on Base, but the tiny Base "S" needs an explicit pick (M-457)
     expect(choicesOf().map((c) => (c.value as { address: string }).address)).toEqual([realBaseS.address]);
-    expect(logs.join('\n')).toMatch(/largest token with this symbol is on Sonic/);
+    expect(logs.join('\n')).toMatch(/The largest \$S is on Sonic/);
   });
 
   it('shows a fitting native entry on the requested chain in the picker', async () => {
@@ -319,7 +319,7 @@ describe('lookupToken — --chain cannot hide a cross-chain lookalike (M-457)', 
 
     expect(mockSelect).toHaveBeenCalledOnce();
     expect(strip(choicesOf()[0].name)).toContain('possible lookalike');
-    expect(logs.join('\n')).toMatch(/largest token with this symbol is on Ethereum \(MC \$3\.00B\)/);
+    expect(logs.join('\n')).toMatch(/The largest \$PEPE is on Ethereum \(MC \$3\.00B\)/);
   });
 
   it('refuses without a terminal and asks for the contract address', async () => {
@@ -351,5 +351,60 @@ describe('lookupToken — --chain cannot hide a cross-chain lookalike (M-457)', 
     mockSearch.mockResolvedValue({ success: true, data: [REAL_PEPE, SOL_PEPE] });
     const t = await lookupToken(SOL_PEPE.address, { chain: 'solana' });
     expect(t.address).toBe(SOL_PEPE.address);
+  });
+
+  // Market caps below are taken from the live search API (Dec 2026)
+  const USDC_ETH = { symbol: 'USDC', address: '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48', chain: '1', marketCap: 46_633_383_438 };
+  const USDC_OP = { symbol: 'USDC', address: '0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85', chain: '10', marketCap: 142_438_531 };
+  const USDT_ETH = { symbol: 'USDT', address: '0xdAC17F958D2ee523a2206206994597C13D831ec7', chain: '1', marketCap: 80_243_861_255 };
+  const USDT_BASE = { symbol: 'USDT', address: '0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2', chain: '8453', marketCap: 23_838_998 };
+
+  it('keeps bridged stablecoins on smaller chains usable without a terminal', async () => {
+    setTTY(false);
+    mockSearch.mockResolvedValue({ success: true, data: [USDC_ETH, USDC_OP] });
+    expect((await lookupToken('USDC', { chain: 'optimism' })).address).toBe(USDC_OP.address);
+    mockSearch.mockResolvedValue({ success: true, data: [USDT_ETH, USDT_BASE] });
+    expect((await lookupToken('$USDT', { chain: 'base' })).address).toBe(USDT_BASE.address);
+    expect(mockSelect).not.toHaveBeenCalled();
+  });
+
+  it('never flags native coins, which the search reports with market cap 0', async () => {
+    setTTY(false);
+    const native = (chain: string) => ({ symbol: 'ETH', address: '0x0000000000000000000000000000000000000000', chain, marketCap: 0 });
+    mockSearch.mockResolvedValue({ success: true, data: [
+      native('1'), native('8453'), native('4663'),
+      { symbol: 'ETH', address: 'Fu7cqLZsDR5dhub45WCCnJDQbirgdhkjUxnSpocfUuZS', chain: '101', marketCap: 62_934_595 },
+    ] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(strip(a.join(' '))); });
+
+    const t = await lookupToken('$ETH', { chain: 'base' });
+    expect(t).toMatchObject({ symbol: 'ETH', chain: 'base' });
+    expect(choicesOf().map((c) => strip(c.name)).join('\n')).not.toContain('possible lookalike');
+    expect(logs.join('\n')).not.toMatch(/lookalike|The largest/);
+  });
+
+  it('without a terminal, still offers the picker when the real token is among the candidates', async () => {
+    setTTY(false);
+    mockSearch.mockResolvedValue({ success: true, data: [
+      { symbol: 'USDT', address: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB', chain: 'solana', marketCap: 2_137_406_859 },
+      { symbol: 'USDT', address: 'HBiHPHC6JFCE3cfCrERiFnJUVTzGErhZm9RmsTtzDJUb', chain: 'solana', marketCap: 198_944 },
+      USDT_ETH,
+    ] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+    const t = await lookupToken('$USDT', { chain: 'solana' });
+    expect(t.address).toBe('Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB');
+    expect(strip(choicesOf()[1].name)).toContain('possible lookalike');
+  });
+
+  it('does not flag a token over $10M only because a larger one is on another chain', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [
+      REAL_PEPE,
+      { symbol: 'PEPE', address: '0x7777777777777777777777777777777777777777', chain: 'base', marketCap: 12_000_000 },
+    ] });
+    const t = await lookupToken('$PEPE', { chain: 'base' });
+    expect(t.address).toBe('0x7777777777777777777777777777777777777777');
+    expect(mockSelect).not.toHaveBeenCalled();
   });
 });

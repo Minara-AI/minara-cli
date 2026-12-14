@@ -873,8 +873,17 @@ describe('perps confirmation gates', () => {
     expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: false, leverage: 5 }));
   });
 
-  it('leverage: without --margin and an unknown current mode, non-interactive use fails (M-469)', async () => {
+  it('leverage: without an open position, -s/-l without --margin still defaults to cross', async () => {
     vi.mocked(perpsApi.getUserLeverage).mockResolvedValue([] as never); // no ETH position
+    const { cmd, txConfirm } = await freshCmd('leverage');
+    await cmd.parseAsync(['-s', 'ETH', '-l', '5'], { from: 'user' });
+
+    expect(txConfirm.mock.calls[0][2]?.extra).toContainEqual(['Margin', 'Cross']);
+    expect(mockUpdateLeverage).toHaveBeenCalledWith('test-token', expect.objectContaining({ isCross: true, leverage: 5 }));
+  });
+
+  it('leverage: when the wallet cannot be read, non-interactive use without --margin fails (M-469)', async () => {
+    vi.mocked(perpsApi.getPerpsAddress).mockResolvedValue(null as never); // wallet unreadable
     const { cmd } = await freshCmd('leverage');
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => { throw new Error('exit'); }) as never);
     const errors: string[] = [];
