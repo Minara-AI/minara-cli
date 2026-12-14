@@ -4,7 +4,7 @@
  * non-exact single results, full addresses + market cap in the picker,
  * and length caps on third-party metadata.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('ora', () => ({
   default: () => ({ start: () => ({ stop: vi.fn(), text: '' }) }),
@@ -40,9 +40,20 @@ type Choice = { name: string; value: unknown };
 const choicesOf = (callIdx = 0) => (mockSelect.mock.calls[callIdx][0] as unknown as { choices: Choice[] }).choices;
 const strip = (s: string) => s.replace(/\u001b\[[0-9;]*m/g, '');
 
+const originalIsTTY = process.stdin.isTTY;
+/** Pickers need a terminal; tests run as an interactive session unless they say otherwise. */
+function setTTY(value: boolean | undefined) {
+  Object.defineProperty(process.stdin, 'isTTY', { value, configurable: true });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   vi.spyOn(console, 'log').mockImplementation(() => {});
+  setTTY(true);
+});
+
+afterEach(() => {
+  setTTY(originalIsTTY);
 });
 
 describe('lookupToken — exact ticker', () => {
@@ -82,10 +93,21 @@ describe('lookupToken — lookalikes on the same chain', () => {
 });
 
 describe('lookupToken — chain filter', () => {
-  it('only offers candidates on the requested chain', async () => {
+  it('only offers candidates on the requested chain; a much smaller one needs an explicit pick (M-457)', async () => {
+    // BASE_BONK ($5M) is under 1% of Solana BONK ($1.5B): flagged even though --chain base removed the real one
     mockSearch.mockResolvedValue({ success: true, data: [REAL_BONK, BASE_BONK] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
     const t = await lookupToken('$BONK', { chain: 'base' });
     expect(t.address).toBe(BASE_BONK.address);
+    expect(choicesOf().map((c) => (c.value as { address: string }).address)).toEqual([BASE_BONK.address]);
+    expect(strip(choicesOf()[0].name)).toContain('possible lookalike');
+  });
+
+  it('accepts a single comparable token on the requested chain without prompting', async () => {
+    const BIG_BASE_BONK = { ...BASE_BONK, marketCap: 300_000_000 };
+    mockSearch.mockResolvedValue({ success: true, data: [REAL_BONK, BIG_BASE_BONK] });
+    const t = await lookupToken('$BONK', { chain: 'base' });
+    expect(t.address).toBe(BIG_BASE_BONK.address);
     expect(mockSelect).not.toHaveBeenCalled();
   });
 
@@ -121,9 +143,14 @@ describe('lookupToken — chain filter', () => {
       success: true,
       data: [{ symbol: 'S', name: 'Sonic', address: ZERO, chain: 'sonic', marketCap: 9_000_000_000 }, realBaseS],
     });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(strip(a.join(' '))); });
     const t = await lookupToken('$S', { chain: 'base' });
     expect(t).toMatchObject({ address: realBaseS.address, chain: 'base' });
-    expect(mockSelect).not.toHaveBeenCalled();
+    // the Sonic coin is never offered on Base, but the tiny Base "S" needs an explicit pick (M-457)
+    expect(choicesOf().map((c) => (c.value as { address: string }).address)).toEqual([realBaseS.address]);
+    expect(logs.join('\n')).toMatch(/largest token with this symbol is on Sonic/);
   });
 
   it('shows a fitting native entry on the requested chain in the picker', async () => {
@@ -249,5 +276,80 @@ describe('lookupToken — lookalikes across chains (M-432)', () => {
     await lookupToken('$PEPE');
 
     expect(choicesOf().map((c) => strip(c.name)).join('\n')).not.toContain('possible lookalike');
+  });
+});
+
+describe('lookupToken — no address never becomes the native token (M-457)', () => {
+  it('drops a non-native result without an address instead of resolving it to SOL', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [{ symbol: 'BONK', name: 'Bonk', chain: 'solana', marketCap: 1_000_000 }] });
+    await expect(lookupToken('$BONK')).rejects.toThrow(/BONK: the search returned no contract address/);
+    expect(mockSelect).not.toHaveBeenCalled();
+  });
+
+  it('keeps the real token when only another candidate lacks an address', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [{ symbol: 'BONK', chain: 'solana', marketCap: 9_000_000_000 }, REAL_BONK] });
+    const t = await lookupToken('$BONK');
+    expect(t.address).toBe(REAL_BONK.address);
+    expect(t.address).not.toBe('So11111111111111111111111111111111111111112');
+  });
+
+  it('still resolves the native coin without an address (SOL on Solana, ETH on Base)', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [{ symbol: 'SOL', name: 'Solana', chain: 'solana' }] });
+    const sol = await lookupToken('$SOL');
+    expect(sol.address).toBe('So11111111111111111111111111111111111111112');
+
+    mockSearch.mockResolvedValue({ success: true, data: [{ symbol: 'ETH', name: 'Ether', chain: 'base' }] });
+    const eth = await lookupToken('$ETH', { chain: 'base' });
+    expect(eth).toMatchObject({ chain: 'base' });
+    expect(eth.address?.toLowerCase()).toMatch(/^0x(0{40}|e{40})$/);
+  });
+});
+
+describe('lookupToken — --chain cannot hide a cross-chain lookalike (M-457)', () => {
+  const REAL_PEPE = { symbol: 'PEPE', name: 'Pepe', address: '0x6982508145454Ce325dDbE47a25d4ec3d2311933', chain: 'ethereum', marketCap: 3_000_000_000 };
+  const SOL_PEPE = { symbol: 'PEPE', name: 'Pepe', address: 'FakePepe11111111111111111111111111111111111', chain: 'solana', marketCap: 5_000 };
+
+  it('does not return the only Solana PEPE silently when the real one is on Ethereum', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [REAL_PEPE, SOL_PEPE] });
+    mockSelect.mockImplementationOnce(async (cfg) => (cfg as { choices: Choice[] }).choices[0].value as never);
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(strip(a.join(' '))); });
+
+    await lookupToken('$PEPE', { chain: 'solana' });
+
+    expect(mockSelect).toHaveBeenCalledOnce();
+    expect(strip(choicesOf()[0].name)).toContain('possible lookalike');
+    expect(logs.join('\n')).toMatch(/largest token with this symbol is on Ethereum \(MC \$3\.00B\)/);
+  });
+
+  it('refuses without a terminal and asks for the contract address', async () => {
+    setTTY(false);
+    mockSearch.mockResolvedValue({ success: true, data: [REAL_PEPE, SOL_PEPE] });
+    await expect(lookupToken('$PEPE', { chain: 'solana' })).rejects.toThrow(/may be a lookalike token on Solana.*contract address/);
+    expect(mockSelect).not.toHaveBeenCalled();
+  });
+
+  it('returns the real token silently when the chain is the real one', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [REAL_PEPE, SOL_PEPE] });
+    const t = await lookupToken('$PEPE', { chain: 'ethereum' });
+    expect(t.address).toBe(REAL_PEPE.address);
+    expect(mockSelect).not.toHaveBeenCalled();
+  });
+
+  it('changes nothing when no candidate has a market cap', async () => {
+    mockSearch.mockResolvedValue({ success: true, data: [
+      { symbol: 'PEPE', address: '0x5555555555555555555555555555555555555555', chain: 'ethereum' },
+      { symbol: 'PEPE', address: 'NoMcPepe1111111111111111111111111111111111', chain: 'solana' },
+    ] });
+    const t = await lookupToken('$PEPE', { chain: 'solana' });
+    expect(t.address).toBe('NoMcPepe1111111111111111111111111111111111');
+    expect(mockSelect).not.toHaveBeenCalled();
+  });
+
+  it('typing the contract address is never blocked', async () => {
+    setTTY(false);
+    mockSearch.mockResolvedValue({ success: true, data: [REAL_PEPE, SOL_PEPE] });
+    const t = await lookupToken(SOL_PEPE.address, { chain: 'solana' });
+    expect(t.address).toBe(SOL_PEPE.address);
   });
 });

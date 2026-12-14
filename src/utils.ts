@@ -239,6 +239,13 @@ export const NATIVE_SYMBOLS: Partial<Record<Chain, readonly string[]>> = {
  * Without a symbol, only an entry listed on that same chain is trusted.
  * EVM placeholders are never valid on Solana.
  */
+/** Whether `symbol` is the native coin of `chain` (e.g. SOL on Solana). */
+export function isNativeSymbolOf(symbol: string | null | undefined, chain: string | null | undefined): boolean {
+  const c = normalizeChain(chain ?? undefined);
+  const sym = symbol?.trim().toUpperCase();
+  return !!c && !!sym && (NATIVE_SYMBOLS[c] ?? []).includes(sym);
+}
+
 export function placeholderFitsChain(token: { symbol?: string | null; chain?: string | null }, chain: Chain): boolean {
   if (chain === 'solana') return false;
   const sym = token.symbol?.trim().toUpperCase();
@@ -346,13 +353,18 @@ export interface LookupTokenOptions {
  *   that chain's native token, and is then shown on that chain; typing the
  *   placeholder itself resolves to the chain's native token directly.
  *
+ * - A result without an address is only kept when it is its chain's native
+ *   coin; it is never turned into the native token's address (M-457).
+ *
  * When several candidates remain the user is prompted to pick one. Choices
  * show the full contract address and market cap, sorted by chain gas cost
- * and then market cap. When the candidates share one symbol, a token with an
- * unknown market cap or one under 1% of the largest is flagged as a likely
- * lookalike and listed last, whatever its chain. Warnings are shown when one
- * chain has several tokens with the symbol and when the symbol spans several
- * chains.
+ * and then market cap. A token with an unknown market cap or one under 1% of
+ * the largest token with the same symbol — on any chain, measured before the
+ * chain filter — is flagged as a likely lookalike: listed last, never accepted
+ * silently (even as the only candidate left), and refused without a terminal
+ * so the user passes the contract address (M-432, M-457). Warnings are shown
+ * when one chain has several tokens with the symbol and when the symbol spans
+ * several chains.
  */
 export async function lookupToken(tokenInput: string, opts: LookupTokenOptions = {}): Promise<TokenDisplayInfo> {
   const trimmed = tokenInput.trim();
@@ -401,6 +413,19 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
       name: t.name === undefined || t.name === null ? t.name : cleanTokenText(t.name, TOKEN_NAME_MAX),
     }));
 
+    // A result without an address may only stand for its chain's native coin.
+    // Anything else would be executed as the native token (e.g. SOL) while
+    // the confirmation shows another symbol, so drop it (M-457).
+    const withoutAddress = tokens.filter((t) => !t.address && !isNativeSymbolOf(t.symbol, t.chain));
+    if (withoutAddress.length > 0) {
+      tokens = tokens.filter((t) => !withoutAddress.includes(t));
+      if (tokens.length === 0) {
+        throw new Error(
+          `${sanitizeTerminal(withoutAddress[0].symbol ?? trimmed)}: the search returned no contract address — use the contract address.`,
+        );
+      }
+    }
+
     // A native placeholder executes on the requested chain: show and rank it there
     const chainOf = (t: typeof tokens[number]) =>
       (wantChain && isEvmNativePlaceholder(t.address) ? wantChain : t.chain);
@@ -438,6 +463,25 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
       tokens = exactSym;
     }
 
+    // ── Lookalike reference: every chain, before the chain filter ───────
+    // A cheap-chain clone must stay flagged after --chain removes the real
+    // token from the list (M-457), so the reference is taken here.
+    const mcapOf = (t: typeof tokens[number]) => {
+      const v = Number(t.marketCap);
+      return Number.isFinite(v) && v > 0 ? v : -1;
+    };
+    const allCandidates = tokens;
+    const largestPeer = (t: typeof tokens[number]) => {
+      const sym = t.symbol?.toLowerCase();
+      const peers = sym ? allCandidates.filter((p) => p.symbol?.toLowerCase() === sym) : [];
+      if (peers.length < 2) return undefined;
+      return peers.reduce((best, p) => (mcapOf(p) > mcapOf(best) ? p : best), peers[0]);
+    };
+    const lookalike = (t: typeof tokens[number]) => {
+      const top = largestPeer(t);
+      return !!top && top !== t && mcapOf(top) > 0 && mcapOf(t) < mcapOf(top) * LOOKALIKE_MCAP_RATIO;
+    };
+
     // ── Restrict to the chain the user already chose ────────────────────
     if (wantChain) {
       const filtered = tokens.filter(onWantedChain);
@@ -459,30 +503,25 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
     }
 
     // ── Single result: only accept silently on an exact symbol/address match
+    // that is not a likely lookalike of a larger token on another chain
     if (tokens.length === 1) {
       const t = tokens[0];
-      if (t.symbol?.toLowerCase() === kw || t.address?.toLowerCase() === kw) {
+      if ((t.symbol?.toLowerCase() === kw || t.address?.toLowerCase() === kw) && !lookalike(t)) {
         return toInfo(t);
       }
       // otherwise fall through and show it for explicit confirmation
     }
 
     // ── Pick from candidates ─────────────────────────────────────────────
-    const mcap = (t: typeof tokens[number]) => {
-      const v = Number(t.marketCap);
-      return Number.isFinite(v) && v > 0 ? v : -1;
-    };
+    const mcap = mcapOf;
     const chainKey = (t: typeof tokens[number]) => normalizeChain(chainOf(t)) ?? String(chainOf(t) ?? '');
     const sameSymbol = new Set(tokens.map((t) => t.symbol?.toLowerCase())).size === 1;
 
-    // Anyone can deploy a token with a popular symbol on a cheap chain. When
-    // several tokens share the symbol, one whose market cap is unknown or under
-    // LOOKALIKE_MCAP_RATIO of the largest is treated as a likely lookalike on
-    // every chain, not just the chain of the real token: it is listed last,
-    // labelled, and never tagged "lowest gas" (M-432).
-    const maxMcap = Math.max(...tokens.map(mcap));
-    const lookalike = (t: typeof tokens[number]) =>
-      sameSymbol && tokens.length > 1 && maxMcap > 0 && mcap(t) < maxMcap * LOOKALIKE_MCAP_RATIO;
+    // Anyone can deploy a token with a popular symbol on a cheap chain. A
+    // token whose market cap is unknown or under LOOKALIKE_MCAP_RATIO of the
+    // largest token with the same symbol — on any chain, including chains
+    // removed by --chain — is a likely lookalike: listed last, labelled, never
+    // tagged "lowest gas", and never picked without a terminal (M-432, M-457).
     const sorted = [...tokens].sort(
       (a, b) => Number(lookalike(a)) - Number(lookalike(b))
         || chainGasRank(chainOf(a)) - chainGasRank(chainOf(b))
@@ -506,6 +545,17 @@ export async function lookupToken(tokenInput: string, opts: LookupTokenOptions =
     }
     if (lookalikes.length > 0) {
       warn(`${lookalikes.length} of these ${lookalikes.length === 1 ? 'has' : 'have'} an unknown market cap or one under ${LOOKALIKE_MCAP_RATIO * 100}% of the largest — likely lookalike${lookalikes.length === 1 ? '' : 's'}, listed last.`);
+      // The larger token may have been filtered out by --chain: name it
+      const top = largestPeer(lookalikes[0]);
+      if (top && !sorted.includes(top)) {
+        warn(`The largest token with this symbol is on ${displayChain(top.chain)} (MC ${formatCompactUsd(top.marketCap)}), not on ${displayChain(chainOf(lookalikes[0]))}.`);
+      }
+      if (!process.stdin.isTTY) {
+        throw new Error(
+          `${sanitizeTerminal(trimmed)} may be a lookalike token${wantChain ? ` on ${displayChain(wantChain)}` : ''}. `
+          + 'Pass the contract address of the token you mean instead.',
+        );
+      }
     }
 
     const first = sorted[0];
