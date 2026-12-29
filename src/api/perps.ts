@@ -1,3 +1,11 @@
+import type {
+  FrontendOpenOrder,
+  PerpAsset,
+  PerpLeverage,
+  PerpPosition,
+  RestClient,
+  UserFill,
+} from '@siebly/hyperliquid-api';
 import { get, post } from './client.js';
 import { sanitizeDeep } from '../sanitize.js';
 import type {
@@ -195,11 +203,18 @@ export async function getPerpsAddress(token: string): Promise<string | null> {
 
 // ── Hyperliquid public API (no auth) ─────────────────────────────────────
 
-export interface HlAssetMeta {
-  name: string;
-  maxLeverage: number;
-  szDecimals: number;
+// Load the SDK only when a command needs Hyperliquid data, keeping other
+// commands' start-up time unchanged.
+let hyperliquidClient: Promise<RestClient> | undefined;
+
+function getHyperliquidClient(): Promise<RestClient> {
+  hyperliquidClient ??= import('@siebly/hyperliquid-api').then(
+    ({ RestClient }) => new RestClient()
+  );
+  return hyperliquidClient;
 }
+
+export type HlAssetMeta = Pick<PerpAsset, 'name' | 'maxLeverage' | 'szDecimals'>;
 
 export interface HlAssetInfo extends HlAssetMeta {
   markPx: number;
@@ -211,16 +226,8 @@ let _assetInfoCache: HlAssetInfo[] | null = null;
 export async function getAssetMeta(): Promise<HlAssetInfo[]> {
   if (_assetInfoCache) return _assetInfoCache;
   try {
-    const res = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
-    });
-    const json = (sanitizeDeep(await res.json())) as [
-      { universe: HlAssetMeta[] },
-      { markPx: string; midPx?: string }[],
-    ];
-    const [meta, ctxs] = json;
+    const client = await getHyperliquidClient();
+    const [meta, ctxs] = sanitizeDeep(await client.getPerpAssetContexts());
     _assetInfoCache = (meta.universe ?? []).map((m, i) => ({
       ...m,
       markPx: Number(ctxs?.[i]?.markPx ?? 0),
@@ -231,103 +238,73 @@ export async function getAssetMeta(): Promise<HlAssetInfo[]> {
   }
 }
 
-export interface HlOpenOrder {
-  coin: string;
-  limitPx: string;
-  oid: number;
+export type HlOpenOrder = Pick<
+  FrontendOpenOrder,
+  'coin' | 'limitPx' | 'oid' | 'sz' | 'timestamp'
+> & {
   side: string;   // 'A' (sell) or 'B' (buy)
-  sz: string;
-  timestamp: number;
-  // frontendOpenOrders extras — tell a TP/SL protecting a position apart
-  orderType?: string;        // e.g. "Limit", "Stop Market", "Take Profit Limit"
-  reduceOnly?: boolean;
-  isTrigger?: boolean;
-  triggerPx?: string;
-  isPositionTpsl?: boolean;
-}
+} & Partial<
+  // frontendOpenOrders extras: tell a TP/SL protecting a position apart
+  Pick<
+    FrontendOpenOrder,
+    'orderType' | 'reduceOnly' | 'isTrigger' | 'triggerPx' | 'isPositionTpsl'
+  >
+>;
 
 /**
- * Fetch user's open orders from Hyperliquid. Uses `frontendOpenOrders`
- * (a superset of `openOrders`) so callers can see order type, reduce-only
+ * Fetch user's open orders from Hyperliquid. Uses frontendOpenOrders
+ * (a superset of openOrders) so callers can see order type, reduce-only
  * and trigger details.
  */
 export async function getOpenOrders(address: string): Promise<HlOpenOrder[]> {
   try {
-    const res = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'frontendOpenOrders', user: address }),
-    });
-    const data = sanitizeDeep(await res.json());
-    return Array.isArray(data) ? data as HlOpenOrder[] : [];
+    const client = await getHyperliquidClient();
+    const data = sanitizeDeep(await client.getFrontendOpenOrders({ user: address }));
+    return Array.isArray(data) ? data : [];
   } catch {
     return [];
   }
 }
 
-export interface HlFill {
-  coin: string;
-  px: string;
-  sz: string;
+export type HlFill = Pick<
+  UserFill,
+  'coin' | 'px' | 'sz' | 'time' | 'dir' | 'closedPnl' | 'fee' | 'oid' | 'tid'
+> & {
   side: string;   // 'A' (sell) or 'B' (buy)
-  time: number;
-  dir: string;     // 'Open Long', 'Close Short', etc.
-  closedPnl: string;
-  fee: string;
-  oid: number;
-  tid: number;
-}
+};
 
 /** Fetch user trade fills directly from Hyperliquid (last 7 days by default). */
 export async function getUserFills(address: string, days = 7): Promise<HlFill[]> {
   try {
     const startTime = Date.now() - days * 24 * 60 * 60 * 1000;
-    const res = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'userFillsByTime',
-        user: address,
-        startTime,
-        aggregateByTime: true,
-      }),
-    });
-    const data = sanitizeDeep(await res.json());
-    return Array.isArray(data) ? data as HlFill[] : [];
+    const client = await getHyperliquidClient();
+    const data = sanitizeDeep(await client.getUserFillsByTime({
+      user: address,
+      startTime,
+      aggregateByTime: true,
+    }));
+    return Array.isArray(data) ? data : [];
   } catch {
     return [];
   }
 }
 
-export interface HlLeverageInfo {
-  coin: string;
+export interface HlLeverageInfo
+  extends Pick<PerpPosition, 'coin' | 'maxLeverage'> {
   leverageType: string;
-  leverageValue: number;
-  maxLeverage: number;
+  leverageValue: PerpLeverage['value'];
 }
 
 /** Fetch user's per-asset leverage from Hyperliquid clearinghouseState. */
 export async function getUserLeverage(address: string): Promise<HlLeverageInfo[]> {
   try {
-    const res = await fetch('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'clearinghouseState', user: address }),
-    });
-    const data = (sanitizeDeep(await res.json())) as {
-      assetPositions?: {
-        position: {
-          coin: string;
-          leverage: { type: string; value: number };
-          maxLeverage: number;
-        };
-      }[];
-    };
-    return (data.assetPositions ?? []).map((ap) => ({
-      coin: ap.position.coin,
-      leverageType: ap.position.leverage.type,
-      leverageValue: ap.position.leverage.value,
-      maxLeverage: ap.position.maxLeverage,
+    const client = await getHyperliquidClient();
+    const data = sanitizeDeep(await client.getPerpAccountSummary({ user: address }));
+    return (data.assetPositions ?? []).map(({ position }) => ({
+      coin: position.coin,
+      leverageType: position.leverage.type,
+      leverageValue: position.leverage.value,
+      maxLeverage: position.maxLeverage,
     }));
   } catch {
     return [];
