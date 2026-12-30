@@ -1,12 +1,26 @@
 /**
  * Unit tests for src/api/perps.ts
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 vi.mock('../../src/api/client.js', () => ({
   get: vi.fn().mockResolvedValue({ success: true, data: {} }),
   post: vi.fn().mockResolvedValue({ success: true, data: {} }),
 }));
+
+// Exercise the real SDK while routing its read requests to the test transport.
+vi.mock('@siebly/hyperliquid-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@siebly/hyperliquid-api')>();
+  class TestRestClient extends actual.RestClient {
+    constructor(options?: ConstructorParameters<typeof actual.RestClient>[0]) {
+      super({
+        ...options,
+        customFetchFn: (url, init) => globalThis.fetch(url, init),
+      });
+    }
+  }
+  return { ...actual, RestClient: TestRestClient };
+});
 
 import { get, post } from '../../src/api/client.js';
 
@@ -285,87 +299,107 @@ describe('autopilot API', () => {
   });
 });
 
-// ── Hyperliquid direct API (fetch) ───────────────────────────────────────
+// ── Hyperliquid public API ───────────────────────────────────────────────
 
 describe('Hyperliquid API', () => {
-  const mockFetch = vi.fn();
+  const mockFetch = vi.fn<typeof fetch>();
+  const response = (data: unknown, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  const requestBody = () => JSON.parse(String(mockFetch.mock.calls[0][1]?.body));
 
   beforeEach(() => {
+    mockFetch.mockReset();
     vi.stubGlobal('fetch', mockFetch);
   });
 
-  it('getAssetMeta should POST to Hyperliquid info with metaAndAssetCtxs', async () => {
-    mockFetch.mockResolvedValueOnce({
-      json: vi.fn().mockResolvedValue([
-        { universe: [{ name: 'ETH', maxLeverage: 50, szDecimals: 4 }] },
-        [{ markPx: '2500' }],
-      ]),
-    });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('getAssetMeta should request metaAndAssetCtxs and cache the result', async () => {
+    mockFetch.mockResolvedValueOnce(response([
+      { universe: [{ name: 'ETH', maxLeverage: 50, szDecimals: 4 }] },
+      [{ markPx: '2500' }],
+    ]));
     const result = await perps.getAssetMeta();
-    expect(mockFetch).toHaveBeenCalledWith('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'metaAndAssetCtxs' }),
-    });
+    expect(mockFetch.mock.calls[0][1]?.method).toBe('POST');
+    expect(new URL(String(mockFetch.mock.calls[0][0])).pathname).toBe('/info');
+    expect(requestBody()).toEqual({ type: 'metaAndAssetCtxs' });
     expect(result).toEqual([{ name: 'ETH', maxLeverage: 50, szDecimals: 4, markPx: 2500 }]);
+    await expect(perps.getAssetMeta()).resolves.toBe(result);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('getOpenOrders should POST to Hyperliquid info with frontendOpenOrders and user', async () => {
-    mockFetch.mockResolvedValueOnce({
-      json: vi.fn().mockResolvedValue([
-        { coin: 'ETH', limitPx: '2500', oid: 1, side: 'B', sz: '0.1', timestamp: 1700000000 },
-      ]),
-    });
+  it('getOpenOrders should request frontendOpenOrders and preserve trigger details', async () => {
+    const order = {
+      coin: 'ETH', limitPx: '2500', oid: 1, side: 'B', sz: '0.1', timestamp: 1700000000,
+      orderType: 'Stop Market', reduceOnly: true, isTrigger: true, triggerPx: '2400',
+    };
+    mockFetch.mockResolvedValueOnce(response([order]));
     const result = await perps.getOpenOrders('0xUserAddr');
-    expect(mockFetch).toHaveBeenCalledWith('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'frontendOpenOrders', user: '0xUserAddr' }),
-    });
-    expect(result).toHaveLength(1);
-    expect(result[0].coin).toBe('ETH');
-    expect(result[0].oid).toBe(1);
+    expect(requestBody()).toEqual({ type: 'frontendOpenOrders', user: '0xUserAddr' });
+    expect(result).toEqual([order]);
   });
 
-  it('getUserFills should POST to Hyperliquid info with userFillsByTime', async () => {
-    mockFetch.mockResolvedValueOnce({
-      json: vi.fn().mockResolvedValue([
-        { coin: 'ETH', px: '2500', sz: '0.1', side: 'B', time: 1700000000, dir: 'Open Long', closedPnl: '0', fee: '0.1', oid: 1, tid: 1 },
-      ]),
-    });
+  it('getUserFills should request aggregated userFillsByTime for the selected period', async () => {
+    const now = 1700000000000;
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    mockFetch.mockResolvedValueOnce(response([
+      { coin: 'ETH', px: '2500', sz: '0.1', side: 'B', time: 1700000000, dir: 'Open Long', closedPnl: '0', fee: '0.1', oid: 1, tid: 1 },
+    ]));
     const result = await perps.getUserFills('0xUserAddr', 7);
-    expect(mockFetch).toHaveBeenCalledWith('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: expect.any(String),
+    expect(requestBody()).toEqual({
+      type: 'userFillsByTime',
+      user: '0xUserAddr',
+      startTime: now - 7 * 24 * 60 * 60 * 1000,
+      aggregateByTime: true,
     });
-    const body = JSON.parse(mockFetch.mock.calls[0][1].body);
-    expect(body).toMatchObject({ type: 'userFillsByTime', user: '0xUserAddr', aggregateByTime: true });
-    expect(typeof body.startTime).toBe('number');
     expect(result).toHaveLength(1);
     expect(result[0].coin).toBe('ETH');
   });
 
-  it('getUserLeverage should POST to Hyperliquid info with clearinghouseState', async () => {
-    mockFetch.mockResolvedValueOnce({
-      json: vi.fn().mockResolvedValue({
-        assetPositions: [
-          {
-            position: {
-              coin: 'ETH',
-              leverage: { type: 'cross', value: 10 },
-              maxLeverage: 50,
-            },
+  it('getUserLeverage should request clearinghouseState and sanitize the result', async () => {
+    mockFetch.mockResolvedValueOnce(response({
+      assetPositions: [
+        {
+          position: {
+            coin: 'ET\u001b[2KH',
+            leverage: { type: 'cross', value: 10 },
+            maxLeverage: 50,
           },
-        ],
-      }),
-    });
+        },
+      ],
+    }));
     const result = await perps.getUserLeverage('0xUserAddr');
-    expect(mockFetch).toHaveBeenCalledWith('https://api.hyperliquid.xyz/info', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ type: 'clearinghouseState', user: '0xUserAddr' }),
-    });
+    expect(requestBody()).toEqual({ type: 'clearinghouseState', user: '0xUserAddr' });
     expect(result).toEqual([{ coin: 'ETH', leverageType: 'cross', leverageValue: 10, maxLeverage: 50 }]);
+  });
+
+  it('should return empty results when Hyperliquid requests fail', async () => {
+    mockFetch.mockImplementation(async () => response({ error: 'unavailable' }, 503));
+    await expect(perps.getOpenOrders('0xUserAddr')).resolves.toEqual([]);
+    await expect(perps.getUserFills('0xUserAddr')).resolves.toEqual([]);
+    await expect(perps.getUserLeverage('0xUserAddr')).resolves.toEqual([]);
+
+    mockFetch.mockRejectedValue(new Error('network error'));
+    await expect(perps.getOpenOrders('0xUserAddr')).resolves.toEqual([]);
+  });
+
+  it('should retry asset metadata after a failed request', async () => {
+    vi.resetModules();
+    const fresh = await import('../../src/api/perps.js');
+    mockFetch.mockResolvedValueOnce(response({ error: 'unavailable' }, 503));
+    await expect(fresh.getAssetMeta()).resolves.toEqual([]);
+    mockFetch.mockResolvedValueOnce(response([
+      { universe: [{ name: 'BTC', maxLeverage: 40, szDecimals: 5 }] },
+      [{ markPx: '90000' }],
+    ]));
+    await expect(fresh.getAssetMeta()).resolves.toEqual([
+      { name: 'BTC', maxLeverage: 40, szDecimals: 5, markPx: 90000 },
+    ]);
   });
 });

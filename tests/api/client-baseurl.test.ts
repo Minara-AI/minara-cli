@@ -9,6 +9,20 @@ vi.mock('../../src/config.js', () => ({
   loadConfig: () => ({ ...configState }),
 }));
 
+// Exercise the real SDK while routing its read requests to the test transport.
+vi.mock('@siebly/hyperliquid-api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@siebly/hyperliquid-api')>();
+  class TestRestClient extends actual.RestClient {
+    constructor(options?: ConstructorParameters<typeof actual.RestClient>[0]) {
+      super({
+        ...options,
+        customFetchFn: (url, init) => globalThis.fetch(url, init),
+      });
+    }
+  }
+  return { ...actual, RestClient: TestRestClient };
+});
+
 import { isTrustedBaseUrl, get, post, getApiBaseUrl } from '../../src/api/client.js';
 
 const fetchMock = vi.fn();
@@ -130,13 +144,10 @@ describe('response sanitization at the API boundary', () => {
   });
 
   it('sanitizes Hyperliquid public API responses too', async () => {
-    fetchMock.mockResolvedValueOnce({
-      ok: true,
-      json: async () => [
-        { universe: [{ name: `FAKE${ESC}[2K\nCOIN`, szDecimals: 2, maxLeverage: 5 }] },
-        [{ markPx: '1.5' }],
-      ],
-    });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([
+      { universe: [{ name: 'FAKE' + ESC + '[2K\nCOIN', szDecimals: 2, maxLeverage: 5 }] },
+      [{ markPx: '1.5' }],
+    ]), { status: 200 }));
     const { getAssetMeta } = await import('../../src/api/perps.js');
     const assets = await getAssetMeta();
     expect(assets[0].name).toBe('FAKE COIN');
